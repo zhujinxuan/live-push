@@ -1,0 +1,7 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Live Push Bridge",
+  "description": "Connects Antigravity App to the local live-push Hub over WebSocket and delivers Wake Requests via agentapi."
+}
