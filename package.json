@@ -3,7 +3,11 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "live-push": "./hub/src/cli.ts"
+  },
   "scripts": {
-    "test": "bun test"
+    "test": "bun test",
+    "live-push": "bun ./hub/src/cli.ts"
   }
 }
