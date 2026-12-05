@@ -11,6 +11,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { ensureToken, extractBearerToken, isTokenMatch } from "./auth";
+import { createAntigravityHooks } from "./antigravity";
 import { HubLogger } from "./logger";
 import {
   DEFAULT_HUB_HOST,
@@ -209,6 +210,7 @@ export async function startHubServer(options: HubOptions = {}): Promise<HubServe
     maxBytes: options.maxLogBytes,
     secretToken: token,
   });
+  const hooks = options.hooks ?? createAntigravityHooks();
 
   const activeSockets = new Set<ServerWebSocket<WsData>>();
   const ompSessions = new Map<string, OmpSessionEntry>();
@@ -260,7 +262,7 @@ export async function startHubServer(options: HubOptions = {}): Promise<HubServe
     }
 
     if (wasActive && ws.data.role) {
-      options.hooks?.onWorkerDisconnected?.(ws.data.role, ws);
+      hooks.onWorkerDisconnected?.(ws.data.role, ws);
     }
   }
 
@@ -370,8 +372,8 @@ export async function startHubServer(options: HubOptions = {}): Promise<HubServe
         for (const entry of ompSessions.values()) {
           allSessions.push(entry.summary);
         }
-        if (options.hooks?.getExtraSessions) {
-          allSessions.push(...options.hooks.getExtraSessions());
+        if (hooks.getExtraSessions) {
+          allSessions.push(...hooks.getExtraSessions());
         }
 
         const filtered = allSessions.filter((s) => {
@@ -412,8 +414,8 @@ export async function startHubServer(options: HubOptions = {}): Promise<HubServe
           }
         }
 
-        if (options.hooks?.routeSend) {
-          const hookRes = await options.hooks.routeSend(payload, extCtx);
+        if (hooks.routeSend) {
+          const hookRes = await hooks.routeSend(payload, extCtx);
           if (hookRes) {
             return hookRes;
           }
@@ -438,8 +440,8 @@ export async function startHubServer(options: HubOptions = {}): Promise<HubServe
         return jsonResponse({ ok: true }, 200);
       }
 
-      if (options.hooks?.onHttpRequest) {
-        const hookRes = await options.hooks.onHttpRequest(req, url, extCtx);
+      if (hooks.onHttpRequest) {
+        const hookRes = await hooks.onHttpRequest(req, url, extCtx);
         if (hookRes) {
           return hookRes;
         }
@@ -514,7 +516,7 @@ export async function startHubServer(options: HubOptions = {}): Promise<HubServe
             };
             ompSessions.set(sessionId, { ws, summary });
             logger.info("omp_session_registered", { session_id: sessionId });
-            options.hooks?.onWorkerConnected?.("omp-session", ws, msg);
+            hooks.onWorkerConnected?.("omp-session", ws, msg);
             return;
           }
 
@@ -535,7 +537,7 @@ export async function startHubServer(options: HubOptions = {}): Promise<HubServe
             logger.info("antigravity_worker_connected", {
               pid: typeof msg.pid === "number" ? msg.pid : undefined,
             });
-            options.hooks?.onWorkerConnected?.("antigravity-worker", ws, msg);
+            hooks.onWorkerConnected?.("antigravity-worker", ws, msg);
             return;
           }
         }
@@ -633,7 +635,7 @@ export async function startHubServer(options: HubOptions = {}): Promise<HubServe
         }
 
         if (ws.data.role) {
-          options.hooks?.onWorkerMessage?.(ws.data.role, msg, ws);
+          hooks.onWorkerMessage?.(ws.data.role, msg, ws);
         }
       },
       pong(ws) {
@@ -687,7 +689,7 @@ export async function startHubServer(options: HubOptions = {}): Promise<HubServe
     }
     stopped = true;
     clearInterval(heartbeatTimer);
-    options.hooks?.onStop?.();
+    hooks.onStop?.();
     for (const ws of [...activeSockets]) {
       try {
         ws.close(1000, "hub_shutdown");

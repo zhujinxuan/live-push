@@ -1,0 +1,18 @@
+{
+  "live-push-announce": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/announce.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/announce.mjs",
+        "timeout": 5
+      }
+    ]
+  }
+}

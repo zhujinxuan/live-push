@@ -1,0 +1,6 @@
+{
+  "name": "live-push",
+  "version": "1.0.0",
+  "displayName": "Live Push",
+  "description": "Local session-wake bridge for Antigravity App via the live-push Hub and agentapi"
+}
