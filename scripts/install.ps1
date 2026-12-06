@@ -54,14 +54,21 @@ if (-not (Test-Path -LiteralPath $resolvedBunPath)) {
 }
 
 $targetPluginDir = Join-Path $resolvedAntigravityPluginsDir "live-push"
+$managedMarkerName = ".live-push-managed.json"
 $existingPlugin = $null
 if (Test-Path -LiteralPath $resolvedAntigravityPluginsDir -PathType Container) {
   # Inspect the directory entry, not whether its target resolves. This also finds dangling links.
   $existingPlugin = Get-ChildItem -LiteralPath $resolvedAntigravityPluginsDir -Filter "live-push" -Force |
     Where-Object Name -EQ "live-push"
 }
-if ($null -ne $existingPlugin -and $existingPlugin.LinkType -notin @("Junction", "SymbolicLink")) {
-  throw "Cannot install over '$targetPluginDir': it is not a junction or symbolic link. Move it aside and rerun the installer."
+if ($null -ne $existingPlugin) {
+  $isLink = $existingPlugin.LinkType -in @("Junction", "SymbolicLink")
+  $isManagedDir = (-not $isLink) -and
+    ($existingPlugin.Attributes -band [System.IO.FileAttributes]::Directory) -and
+    (Test-Path -LiteralPath (Join-Path $targetPluginDir $managedMarkerName) -PathType Leaf)
+  if (-not $isLink -and -not $isManagedDir) {
+    throw "Cannot install over '$targetPluginDir': it is not managed by live-push. Move it aside and rerun the installer."
+  }
 }
 
 # 1. Ensure LIVE_PUSH_HOME exists and write runtime.json (UTF-8 without BOM)
@@ -93,34 +100,43 @@ if (-not $SkipOmpLink) {
   }
 }
 
-# 4. Link antigravity-plugin into <AntigravityPluginsDir>\live-push
+# 4. Install antigravity-plugin as a real directory into <AntigravityPluginsDir>\live-push
+#    (Go language_server.exe skips Windows NTFS junctions during plugin discovery.)
 if (-not (Test-Path -LiteralPath $resolvedAntigravityPluginsDir -PathType Container)) {
   New-Item -ItemType Directory -Force -Path $resolvedAntigravityPluginsDir | Out-Null
 }
 
 if ($null -ne $existingPlugin) {
-  if ($existingPlugin.Attributes -band [System.IO.FileAttributes]::Directory) {
-    [System.IO.Directory]::Delete($targetPluginDir, $false)
+  if ($existingPlugin.LinkType -in @("Junction", "SymbolicLink")) {
+    if ($existingPlugin.Attributes -band [System.IO.FileAttributes]::Directory) {
+      [System.IO.Directory]::Delete($targetPluginDir, $false)
+    } else {
+      [System.IO.File]::Delete($targetPluginDir)
+    }
   } else {
-    [System.IO.File]::Delete($targetPluginDir)
+    Remove-Item -LiteralPath $targetPluginDir -Recurse -Force
   }
 }
 
-$installMode = "junction"
-try {
-  New-Item -ItemType Junction -Path $targetPluginDir -Target $antigravityPluginDir | Out-Null
-} catch {
-  try {
-    $installMode = "symlink"
-    New-Item -ItemType SymbolicLink -Path $targetPluginDir -Target $antigravityPluginDir | Out-Null
-  } catch {
-    throw "Cannot link '$targetPluginDir' to '$antigravityPluginDir'. Use a plugins directory on a Windows volume that supports junctions or symbolic links. $($_.Exception.Message)"
+New-Item -ItemType Directory -Force -Path $targetPluginDir | Out-Null
+Get-ChildItem -LiteralPath $antigravityPluginDir -Force |
+  Where-Object Name -NE "test" |
+  ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $targetPluginDir -Recurse -Force
   }
+
+$managedMarkerPath = Join-Path $targetPluginDir $managedMarkerName
+$managedMarkerObj = [ordered]@{
+  managed_by   = "live-push"
+  source       = $antigravityPluginDir
+  installed_at = [DateTime]::UtcNow.ToString("o")
 }
+$managedMarkerJson = ($managedMarkerObj | ConvertTo-Json -Depth 2) + "`n"
+[System.IO.File]::WriteAllText($managedMarkerPath, $managedMarkerJson, $utf8NoBom)
 
 Write-Output "live-push install complete."
 Write-Output "  runtime.json: $runtimeManifestPath"
-Write-Output "  antigravity-plugin ($installMode): $targetPluginDir"
+Write-Output "  antigravity-plugin (directory): $targetPluginDir"
 if (-not $SkipOmpLink) {
   Write-Output "  omp-plugin linked via: $resolvedOmpCmd plugin link $ompPluginDir"
 }

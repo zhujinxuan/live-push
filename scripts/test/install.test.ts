@@ -156,15 +156,21 @@ describe("scripts/install.ps1", () => {
     expect(ompArgs).toContain("plugin link");
     expect(ompArgs.toLowerCase()).toContain(expectedOmpPluginDir.toLowerCase());
 
-    // 2. Antigravity plugin wired into <pluginsDir>/live-push (preferring junction on Windows)
+    // 2. Antigravity plugin installed as a real directory into <pluginsDir>/live-push (without test/)
     const installedPluginDir = path.join(pluginsDir, "live-push");
     expect(existsSync(installedPluginDir)).toBe(true);
     expect(existsSync(path.join(installedPluginDir, "plugin.json"))).toBe(true);
     expect(existsSync(path.join(installedPluginDir, "hooks.json"))).toBe(true);
+    expect(existsSync(path.join(installedPluginDir, "hub-port.mjs"))).toBe(true);
+    expect(existsSync(path.join(installedPluginDir, "hooks", "announce.mjs"))).toBe(true);
     expect(existsSync(path.join(installedPluginDir, "sidecars", "bridge", "sidecar.json"))).toBe(true);
+    expect(existsSync(path.join(installedPluginDir, "sidecars", "bridge", "main.mjs"))).toBe(true);
     expect(existsSync(path.join(installedPluginDir, "skills", "live-push-id", "SKILL.md"))).toBe(true);
+    expect(existsSync(path.join(installedPluginDir, ".live-push-managed.json"))).toBe(true);
+    expect(existsSync(path.join(installedPluginDir, "test"))).toBe(false);
     const stat = lstatSync(installedPluginDir);
-    expect(stat.isSymbolicLink() || stat.isDirectory()).toBe(true);
+    expect(stat.isDirectory()).toBe(true);
+    expect(stat.isSymbolicLink()).toBe(false);
 
     // 3. runtime.json written without UTF-8 BOM and with valid absolute bun_path & hub_entry
     const runtimePath = path.join(livePushHome, "runtime.json");
@@ -261,14 +267,15 @@ describe("scripts/install.ps1", () => {
       currentUserReadWrite: true,
     });
 
-    // Re-run install.ps1 idempotently when junction already exists
+    // Re-run install.ps1 idempotently when managed directory already exists
     const second = runIsolatedInstall(livePushHome, pluginsDir);
     expect(second.stderr.toString("utf8")).toBe("");
     expect(second.exitCode).toBe(0);
 
-    // Source plugin files remain intact and destination remains wired
+    // Source plugin files remain intact and destination remains installed as a real directory
     expect(existsSync(path.join(REPO_ROOT, "antigravity-plugin", "plugin.json"))).toBe(true);
     expect(existsSync(path.join(pluginsDir, "live-push", "plugin.json"))).toBe(true);
+    expect(lstatSync(path.join(pluginsDir, "live-push")).isSymbolicLink()).toBe(false);
   });
 
   test.each(["dangling", "live"] as const)(
@@ -296,6 +303,8 @@ describe("scripts/install.ps1", () => {
       expect(proc.stderr.toString("utf8")).toBe("");
       expect(proc.exitCode).toBe(0);
       expect(existsSync(path.join(installedPluginDir, "plugin.json"))).toBe(true);
+      expect(lstatSync(installedPluginDir).isDirectory()).toBe(true);
+      expect(lstatSync(installedPluginDir).isSymbolicLink()).toBe(false);
       expect(readFileSync(path.join(preservedDir, "keep.txt"), "utf8")).toBe("old target contents");
     },
   );
