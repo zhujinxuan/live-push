@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { DEFAULT_HUB_PORT, readConfiguredHubPort } from "../hub-port.mjs";
 
 const DEFAULT_HUB_HOST = "127.0.0.1";
-const DEFAULT_HUB_PORT = 17321;
 const THROTTLE_MS = 60_000;
 const HTTP_TIMEOUT_MS = 90;
 const MAX_CACHE_ENTRIES = 64;
@@ -24,20 +24,6 @@ function readJsonSafe(filePath) {
   } catch {
     return null;
   }
-}
-
-function resolvePort(hubState) {
-  const rawEnv = nonEmpty(process.env.LIVE_PUSH_PORT);
-  if (rawEnv !== undefined) {
-    const parsed = Number.parseInt(rawEnv, 10);
-    if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 65535) {
-      return parsed;
-    }
-  }
-  if (typeof hubState?.port === "number" && hubState.port >= 1 && hubState.port <= 65535) {
-    return hubState.port;
-  }
-  return DEFAULT_HUB_PORT;
 }
 
 async function readStdinText() {
@@ -85,6 +71,7 @@ async function main() {
     const conversationId = nonEmpty(input.conversationId);
     if (!conversationId) return;
 
+    const configuredPort = readConfiguredHubPort();
     const homeDir = resolveLivePushHome();
     const tokenPath = join(homeDir, "token");
     if (!existsSync(tokenPath)) return;
@@ -94,7 +81,9 @@ async function main() {
 
     const hubState = readJsonSafe(join(homeDir, "hub.json"));
     const hubPid = typeof hubState?.pid === "number" && hubState.pid > 0 ? hubState.pid : 0;
-    const port = resolvePort(hubState);
+    const savedPort = hubState?.port;
+    const port = configuredPort ??
+      (Number.isInteger(savedPort) && savedPort >= 1 && savedPort <= 65535 ? savedPort : DEFAULT_HUB_PORT);
 
     const hookEventName = typeof input.hookEventName === "string" ? input.hookEventName : "";
     const cachePath = join(homeDir, "announce-cache.json");

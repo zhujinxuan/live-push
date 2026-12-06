@@ -1,5 +1,4 @@
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
-import path from "node:path";
 import { getHubLogPath, getHubRotatedLogPath } from "./paths";
 
 export const DEFAULT_MAX_LOG_BYTES = 1024 * 1024; // 1 MiB
@@ -59,22 +58,27 @@ export class HubLogger {
       event,
       ...(safeMeta ? { meta: safeMeta } : {}),
     };
-    let line = `${JSON.stringify(entry)}\n`;
-    if (this.secretToken && line.includes(this.secretToken)) {
-      line = line.replaceAll(this.secretToken, "[REDACTED]");
+    let line = this.encode(entry);
+    let incomingSize = Buffer.byteLength(line, "utf8");
+    if (incomingSize > this.maxBytes) {
+      line = this.encode({ ts: entry.ts, level, event });
+      incomingSize = Buffer.byteLength(line, "utf8");
+      if (incomingSize > this.maxBytes) {
+        return;
+      }
     }
-
-    const dir = path.dirname(this.logPath);
-    mkdirSync(dir, { recursive: true });
-
     if (existsSync(this.logPath)) {
       const currentSize = statSync(this.logPath).size;
-      const incomingSize = Buffer.byteLength(line, "utf8");
       if (currentSize + incomingSize > this.maxBytes) {
         renameSync(this.logPath, this.rotatedPath);
       }
     }
 
     appendFileSync(this.logPath, line, "utf8");
+  }
+
+  private encode(entry: Record<string, unknown>): string {
+    const line = `${JSON.stringify(entry)}\n`;
+    return this.secretToken ? line.replaceAll(this.secretToken, "[REDACTED]") : line;
   }
 }

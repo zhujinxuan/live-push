@@ -5,7 +5,8 @@ import path from "node:path";
 import { startHubServer, type HubServerHandle } from "../src/server";
 
 const CLI_ENTRY = path.resolve(import.meta.dir, "..", "src", "cli.ts");
-const BUN_EXE = Bun.which("bun") ?? process.execPath;
+const HUB_ENTRY = path.resolve(import.meta.dir, "..", "src", "server.ts");
+const BUN_EXE = process.execPath;
 
 const tempDirs: string[] = [];
 const spawnedHubs: Array<{ homeDir: string; port: number }> = [];
@@ -40,6 +41,8 @@ async function runCli(
       ...process.env,
       LIVE_PUSH_HOME: envOverrides.homeDir,
       LIVE_PUSH_PORT: String(envOverrides.port),
+      LIVE_PUSH_BUN: BUN_EXE,
+      LIVE_PUSH_HUB_ENTRY: HUB_ENTRY,
       ...(envOverrides.extra ?? {}),
     },
     stdout: "pipe",
@@ -129,6 +132,17 @@ describe("live-push CLI", () => {
     expect(second.stdout.toLowerCase()).toContain("reused");
   });
 
+  test("does not use port 0 as a client destination even with a running isolated Hub", async () => {
+    const homeDir = makeTempHome();
+    const hub = await startHubServer({ homeDir, port: 0 });
+    inProcessHubs.push(hub);
+
+    const status = await runCli(["status"], { homeDir, port: 0 });
+
+    expect(status.exitCode).toBe(1);
+    expect(status.stderr).toMatch(/client port.*1.*65535/i);
+  });
+
   test("status reports health and session counts when online, and exits non-zero when offline or unauthorized", async () => {
     const homeDir = makeTempHome();
     const port = reserveFreePort();
@@ -192,13 +206,15 @@ describe("live-push CLI", () => {
     }
   });
 
-  test("list queries /sessions with --workspace and --harness filters, outputs table or --json, and handles offline", async () => {
+  test("list starts an offline Hub and queries /sessions with workspace and harness filters", async () => {
     const homeDir = makeTempHome();
     const freePort = reserveFreePort();
 
-    const offline = await runCli(["list"], { homeDir, port: freePort });
-    expect(offline.exitCode).not.toBe(0);
-    expect(offline.stderr.toLowerCase()).toContain("offline");
+    const coldHome = makeTempHome();
+    spawnedHubs.push({ homeDir: coldHome, port: freePort });
+    const cold = await runCli(["list", "--json"], { homeDir: coldHome, port: freePort });
+    expect(cold.exitCode).toBe(0);
+    expect(JSON.parse(cold.stdout)).toEqual({ sessions: [] });
 
     const hub = await startHubServer({
       homeDir,
@@ -274,14 +290,15 @@ describe("live-push CLI", () => {
     }
   });
 
-  test("send delivers Wake Request with options/images and surfaces 400/401/404/409/502/504/offline with non-zero exit", async () => {
+  test("send starts an offline Hub, delivers messages verbatim and surfaces Hub errors", async () => {
     const homeDir = makeTempHome();
     const freePort = reserveFreePort();
 
-    // Offline -> non-zero exit
-    const offline = await runCli(["send", "sess-1", "hello"], { homeDir, port: freePort });
-    expect(offline.exitCode).not.toBe(0);
-    expect(offline.stderr.toLowerCase()).toContain("offline");
+    const coldHome = makeTempHome();
+    spawnedHubs.push({ homeDir: coldHome, port: freePort });
+    const cold = await runCli(["send", "sess-1", "hello"], { homeDir: coldHome, port: freePort });
+    expect(cold.exitCode).not.toBe(0);
+    expect(cold.stderr).toContain("404");
 
     const hub = await startHubServer({ homeDir, port: 0 });
     inProcessHubs.push(hub);
@@ -368,6 +385,10 @@ describe("live-push CLI", () => {
       expect(receivedFrames[0].images).toEqual([img1, img2]);
       expect(receivedFrames[0].title).toBe("Review UI");
       expect(receivedFrames[0].deliver_as).toBe("followUp");
+
+      const literal = await runCli(["send", "--", "omp-send-1", "--help"], { homeDir, port: hub.port });
+      expect(literal.exitCode).toBe(0);
+      expect(receivedFrames[1]?.message).toBe("--help");
 
       // 400 Invalid Request (non-existent image file)
       const badReq = await runCli(
@@ -491,9 +512,13 @@ describe("live-push CLI", () => {
       "utf8",
     );
 
+    // A registered Worker can restart the Hub before the stop CLI finishes its fallback.
+    const replacementStarted = child.exited.then(() => startHubServer({ homeDir, port }));
     const stopRes = await runCli(["stop", "--timeout", "150"], { homeDir, port });
     expect(stopRes.exitCode).toBe(0);
-    expect(existsSync(hubJsonPath)).toBe(false);
+    const replacement = await replacementStarted;
+    inProcessHubs.push(replacement);
+    expect(JSON.parse(readFileSync(hubJsonPath, "utf8")).pid).toBe(process.pid);
 
     // Verify child actually exited
     const exited = await Promise.race([

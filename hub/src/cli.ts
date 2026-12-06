@@ -5,7 +5,6 @@ import { readToken } from "./auth";
 import { ensureHub, probeHealthz } from "./ensure-hub";
 import {
   DEFAULT_HUB_HOST,
-  DEFAULT_HUB_PORT,
   getHubStatePath,
   resolveHubPort,
   resolveLivePushHome,
@@ -38,17 +37,21 @@ function readHubState(homeDir: string): HubStateFile | null {
 }
 
 function resolveCliContext(): CliContext {
+  const portOverride = process.env.LIVE_PUSH_PORT?.trim() ? resolveHubPort() : undefined;
   const homeDir = resolveLivePushHome();
   const hubState = readHubState(homeDir);
-  const envPort = process.env.LIVE_PUSH_PORT;
-  const port =
-    envPort !== undefined && envPort.trim().length > 0
-      ? resolveHubPort()
-      : (hubState?.port ?? DEFAULT_HUB_PORT);
+  const port = portOverride ?? resolveHubPort(hubState?.port);
   const host = DEFAULT_HUB_HOST;
   const baseUrl = `http://${host}:${port}`;
   const token = readToken(homeDir);
   return { homeDir, port, host, baseUrl, token, hubState };
+}
+
+async function ensureCliContext(): Promise<CliContext> {
+  const ctx = resolveCliContext();
+  const { started } = await ensureHub({ homeDir: ctx.homeDir, port: ctx.port });
+  if (started || !ctx.token) ctx.token = readToken(ctx.homeDir);
+  return ctx;
 }
 
 function printUsage(): void {
@@ -59,7 +62,8 @@ Commands:
   status [--json]
   stop [--timeout <ms>] [--json]
   list [--workspace <path>] [--harness omp|antigravity] [--json]
-  send <session_id> <message> [--harness omp|antigravity] [--image <path>]... [--title <title>] [--deliver auto|followUp|steer|aside] [--timeout <ms>] [--json]`);
+  send <session_id> <message> [--harness omp|antigravity] [--image <path>]... [--title <title>] [--deliver auto|followUp|steer|aside] [--timeout <ms>] [--json]
+  To send literal arguments beginning with '-', put options first, then -- <session_id> <message>.`);
 }
 
 async function cmdEnsure(args: string[]): Promise<number> {
@@ -76,9 +80,7 @@ async function cmdEnsure(args: string[]): Promise<number> {
     }
   }
 
-  const homeDir = resolveLivePushHome();
-  const port = resolveHubPort();
-  const result = await ensureHub({ homeDir, port });
+  const result = await ensureHub();
   if (jsonOutput) {
     console.log(JSON.stringify(result, null, 2));
   } else {
@@ -290,7 +292,7 @@ async function cmdList(args: string[]): Promise<number> {
   const query = params.toString();
   const route = query ? `/sessions?${query}` : "/sessions";
 
-  const ctx = resolveCliContext();
+  const ctx = await ensureCliContext();
   const res = await fetchHubJson<{ sessions: SessionSummary[] }>(ctx, route);
   if (!res.ok) {
     console.error(formatHttpFailure(ctx, res));
@@ -325,6 +327,10 @@ async function cmdSend(args: string[]): Promise<number> {
 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (arg === "--") {
+      positionals.push(...args.slice(i + 1));
+      break;
+    }
     if (arg === "--json") {
       jsonOutput = true;
     } else if (arg === "--help" || arg === "-h") {
@@ -388,7 +394,7 @@ async function cmdSend(args: string[]): Promise<number> {
     body.timeout_ms = timeoutMs;
   }
 
-  const ctx = resolveCliContext();
+  const ctx = await ensureCliContext();
   const fetchTimeoutMs = Math.max((timeoutMs ?? 10_000) + 2_000, 5_000);
   const res = await fetchHubJson<SendApiResponse>(
     ctx,
@@ -531,8 +537,15 @@ async function cmdStop(args: string[]): Promise<number> {
     return 1;
   }
 
-  await waitUntilHubStopped(ctx.port, ctx.host, hubStatePath, 1000);
-  rmSync(hubStatePath, { force: true });
+  const stopped = await waitUntilHubStopped(ctx.port, ctx.host, hubStatePath, 1000);
+  const current = readHubState(ctx.homeDir);
+  if (current?.pid === expectedPid && current?.started_at === ctx.hubState?.started_at) {
+    if (!stopped) {
+      console.error(`Hub PID ${expectedPid} is still responding at ${ctx.baseUrl}`);
+      return 1;
+    }
+    rmSync(hubStatePath, { force: true });
+  }
 
   if (jsonOutput) {
     console.log(

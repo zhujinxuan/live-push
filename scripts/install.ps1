@@ -53,6 +53,17 @@ if (-not (Test-Path -LiteralPath $resolvedBunPath)) {
   throw "Bun executable not found at $resolvedBunPath"
 }
 
+$targetPluginDir = Join-Path $resolvedAntigravityPluginsDir "live-push"
+$existingPlugin = $null
+if (Test-Path -LiteralPath $resolvedAntigravityPluginsDir -PathType Container) {
+  # Inspect the directory entry, not whether its target resolves. This also finds dangling links.
+  $existingPlugin = Get-ChildItem -LiteralPath $resolvedAntigravityPluginsDir -Filter "live-push" -Force |
+    Where-Object Name -EQ "live-push"
+}
+if ($null -ne $existingPlugin -and $existingPlugin.LinkType -notin @("Junction", "SymbolicLink")) {
+  throw "Cannot install over '$targetPluginDir': it is not a junction or symbolic link. Move it aside and rerun the installer."
+}
+
 # 1. Ensure LIVE_PUSH_HOME exists and write runtime.json (UTF-8 without BOM)
 if (-not (Test-Path -LiteralPath $resolvedLivePushHome)) {
   New-Item -ItemType Directory -Force -Path $resolvedLivePushHome | Out-Null
@@ -68,14 +79,10 @@ $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($runtimeManifestPath, $manifestJson, $utf8NoBom)
 
-# 2. Reinforce user-private icacls permissions on token if present
+# 2. Reinforce user-private permissions on token if present
 $tokenPath = Join-Path $resolvedLivePushHome "token"
 if (Test-Path -LiteralPath $tokenPath) {
-  $currentUser = [System.Environment]::UserName
-  $icaclsOutput = & icacls $tokenPath /inheritance:r /remove *S-1-1-0 *S-1-5-32-545 *S-1-5-11 /grant:r "${currentUser}:(R,W)" 2>&1
-  if ($LASTEXITCODE -ne 0) {
-    throw "icacls failed ($LASTEXITCODE): $icaclsOutput"
-  }
+  & (Join-Path $PSScriptRoot "set-private-token-acl.ps1") -TokenPath $tokenPath
 }
 
 # 3. Link omp-plugin via omp plugin link
@@ -86,18 +93,16 @@ if (-not $SkipOmpLink) {
   }
 }
 
-# 4. Link/install antigravity-plugin into <AntigravityPluginsDir>\live-push
-if (-not (Test-Path -LiteralPath $resolvedAntigravityPluginsDir)) {
+# 4. Link antigravity-plugin into <AntigravityPluginsDir>\live-push
+if (-not (Test-Path -LiteralPath $resolvedAntigravityPluginsDir -PathType Container)) {
   New-Item -ItemType Directory -Force -Path $resolvedAntigravityPluginsDir | Out-Null
 }
-$targetPluginDir = Join-Path $resolvedAntigravityPluginsDir "live-push"
 
-if (Test-Path -LiteralPath $targetPluginDir) {
-  $existing = Get-Item -LiteralPath $targetPluginDir -Force
-  if ($existing.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+if ($null -ne $existingPlugin) {
+  if ($existingPlugin.Attributes -band [System.IO.FileAttributes]::Directory) {
     [System.IO.Directory]::Delete($targetPluginDir, $false)
   } else {
-    Remove-Item -LiteralPath $targetPluginDir -Recurse -Force
+    [System.IO.File]::Delete($targetPluginDir)
   }
 }
 
@@ -109,8 +114,7 @@ try {
     $installMode = "symlink"
     New-Item -ItemType SymbolicLink -Path $targetPluginDir -Target $antigravityPluginDir | Out-Null
   } catch {
-    $installMode = "copy"
-    Copy-Item -Path $antigravityPluginDir -Destination $targetPluginDir -Recurse -Force
+    throw "Cannot link '$targetPluginDir' to '$antigravityPluginDir'. Use a plugins directory on a Windows volume that supports junctions or symbolic links. $($_.Exception.Message)"
   }
 }
 

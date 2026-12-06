@@ -9,7 +9,7 @@ import { createAntigravityHooks } from "../../hub/src/antigravity";
 
 const tempDirs: string[] = [];
 const activeHubs: HubServerHandle[] = [];
-const activeProcs: ChildProcess[] = [];
+const activeProcs = new Map<ChildProcess, Promise<void>>();
 
 let shimBuildDir = "";
 let fakeAgentApiExe = "";
@@ -55,6 +55,56 @@ async function getFreePort(): Promise<number> {
   const port = probe.port!;
   probe.stop(true);
   return port;
+}
+
+function trackProcess(child: ChildProcess) {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  activeProcs.set(child, promise);
+  child.once("close", () => {
+    activeProcs.delete(child);
+    resolve();
+  });
+}
+
+async function stopProcess(child: ChildProcess) {
+  const closed = activeProcs.get(child);
+  if (!closed) return;
+  if (child.exitCode === null && child.signalCode === null) child.kill();
+  await closed;
+}
+
+const sidecarEntry = path.resolve(import.meta.dir, "../sidecars/bridge/main.mjs");
+
+function startSidecar(homeDir: string, port: number, env: Record<string, string> = {}, nodeArgs: string[] = []) {
+  const child = spawn("node", [...nodeArgs, sidecarEntry], {
+    stdio: "ignore",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      LIVE_PUSH_HOME: homeDir,
+      LIVE_PUSH_PORT: String(port),
+      LIVE_PUSH_BUN: path.join(homeDir, "unexpected-hub-launch"),
+      LIVE_PUSH_HUB_ENTRY: path.join(homeDir, "unexpected-hub-entry"),
+      LIVE_PUSH_RECONNECT_MIN_MS: "50",
+      LIVE_PUSH_RECONNECT_MAX_MS: "150",
+      ANTIGRAVITY_AGENTAPI_EXE: fakeAgentApiExe,
+      FAKE_AGENTAPI_STATE: "",
+      FAKE_AGENTAPI_LOG: "",
+      ...env,
+    },
+  });
+  trackProcess(child);
+  return child;
+}
+
+async function observe<T>(read: () => T | Promise<T>, ready: (result: T) => boolean): Promise<T> {
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline) {
+    const result = await read();
+    if (ready(result)) return result;
+    await Bun.sleep(20);
+  }
+  throw new Error("Timed out waiting for Sidecar behavior");
 }
 
 beforeAll(async () => {
@@ -106,8 +156,8 @@ if (sub === "get-conversation-metadata") {
     response: {
       conversationMetadata: {
         metadata: {
-          parentConversationId: cfg.parentConversationId ?? "",
-          nestingDepth: cfg.nestingDepth ?? 0,
+          parentConversationId: cfg.parentConversationId,
+          nestingDepth: cfg.nestingDepth,
           workspaceUris: cfg.workspaceUris ?? [],
           workspaces: (cfg.workspaceUris ?? []).map((u: string) => ({ workspaceFolderAbsoluteUri: u })),
           projectId: cfg.projectId ?? "proj-test",
@@ -120,14 +170,18 @@ if (sub === "get-conversation-metadata") {
 
 if (sub === "send-message") {
   let title = "";
-  const positional: string[] = [];
-  for (const a of rest) {
-    if (a.startsWith("--title=")) {
-      title = a.slice("--title=".length);
-    } else {
-      positional.push(a);
+  let offset = 0;
+  // Match the installed Go parser: leading options only, or -- to begin operands.
+  while (rest[offset]?.startsWith("-")) {
+    const option = rest[offset++];
+    if (option === "--") break;
+    if (!option.startsWith("--title=")) {
+      console.error("unsupported send-message option");
+      process.exit(2);
     }
+    title = option.slice("--title=".length);
   }
+  const positional = rest.slice(offset);
   const recipientId = positional[0] || "";
   const content = positional[1] || "";
   const state = loadState();
@@ -152,7 +206,7 @@ console.error("unknown subcommand: " + sub);
 process.exit(2);
 `;
   writeFileSync(shimSourcePath, shimSource, "utf8");
-  const buildProc = Bun.spawnSync(["bun", "build", "--compile", shimSourcePath, "--outfile", fakeAgentApiExe], {
+  const buildProc = Bun.spawnSync([process.execPath, "build", "--compile", shimSourcePath, "--outfile", fakeAgentApiExe], {
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -168,14 +222,7 @@ afterAll(() => {
 });
 
 afterEach(async () => {
-  while (activeProcs.length > 0) {
-    const proc = activeProcs.pop()!;
-    try {
-      proc.kill();
-    } catch {
-      // ignore
-    }
-  }
+  await Promise.all(Array.from(activeProcs.keys(), stopProcess));
   while (activeHubs.length > 0) {
     const hub = activeHubs.pop()!;
     await hub.stop();
@@ -600,6 +647,101 @@ describe("Antigravity Hub & Plugin", () => {
     agWs.close();
   });
 
+  test("a preempted Sidecar stays dormant and leaves the replacement worker registered", async () => {
+    const homeDir = makeTempHome();
+    const hub = await startHubServer({ homeDir, port: 0 });
+    activeHubs.push(hub);
+    const postSend = () => fetch(`http://127.0.0.1:${hub.port}/send`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${hub.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ session_id: "missing-test-conversation", harness: "antigravity", message: "test" }),
+    });
+
+    const child = startSidecar(homeDir, hub.port);
+    await observe(async () => (await postSend()).status, (status) => status === 404);
+
+    const replacement = new WebSocket(`ws://127.0.0.1:${hub.port}/register`);
+    let preempted = false;
+    let metadataRequests = 0;
+    replacement.addEventListener("close", (event) => { preempted = event.code === 4000; });
+    replacement.addEventListener("message", (event) => {
+      const request = JSON.parse(String(event.data));
+      if (request.type !== "metadata") return;
+      metadataRequests++;
+      replacement.send(JSON.stringify({
+        type: "metadata_result", request_id: request.request_id, ok: false, is_top_level: false,
+        error: "not_found",
+      }));
+    });
+    await waitForWsOpen(replacement);
+    replacement.send(JSON.stringify({ type: "auth", token: hub.token }));
+    replacement.send(JSON.stringify({ type: "register", role: "antigravity-worker" }));
+    await observe(async () => {
+      await postSend();
+      return metadataRequests;
+    }, (count) => count > 0);
+
+    // The reconnect timer lives in a separate Node process, so observe it against the platform clock.
+    await Bun.sleep(400);
+    expect(preempted).toBe(false);
+    expect(child.exitCode).toBeNull(); // An exit would cause the supervisor to restart it.
+    expect((await postSend()).status).toBe(404);
+    expect(metadataRequests).toBe(2);
+  });
+
+  test("Sidecar backs off consecutive authorization failures and recovers after token repair", async () => {
+    const homeDir = makeTempHome();
+    const hub = await startHubServer({ homeDir, port: 0 });
+    activeHubs.push(hub);
+    const tokenPath = path.join(homeDir, "token");
+    writeFileSync(tokenPath, `${"0".repeat(64)}\n`);
+    startSidecar(homeDir, hub.port, {
+      LIVE_PUSH_RECONNECT_MIN_MS: "120",
+      LIVE_PUSH_RECONNECT_MAX_MS: "480",
+    });
+
+    const hubEvents = () => readFileSync(path.join(homeDir, "hub.log"), "utf8")
+      .trim().split("\n").map((line) => JSON.parse(line) as { ts: string; event: string });
+    const failures = await observe(
+      () => hubEvents().filter((entry) => entry.event === "ws_auth_failed").map((entry) => Date.parse(entry.ts)),
+      (times) => times.length >= 4,
+    );
+    expect(failures[2]! - failures[1]!).toBeGreaterThanOrEqual(210);
+    expect(failures[3]! - failures[2]!).toBeGreaterThanOrEqual(440);
+    writeFileSync(tokenPath, `${hub.token}\n`);
+    await observe(hubEvents, (events) => events.some((entry) => entry.event === "antigravity_worker_connected"));
+  });
+
+  test("Sidecar rejects explicit client port zero without probing the default Hub", async () => {
+    const homeDir = makeTempHome();
+    // Prevent any contact with a user Hub even when exercising the broken default-port fallback.
+    const networkGuard = encodeURIComponent("globalThis.fetch = () => process.exit(97);");
+    const child = startSidecar(homeDir, 0, {}, [`--import=data:text/javascript,${networkGuard}`]);
+    const exitCode = await observe(() => child.exitCode, (code) => code !== null);
+    expect(exitCode).toBe(1);
+  });
+
+  test("Sidecar refuses metadata that does not verify both top-level guard fields", async () => {
+    const homeDir = makeTempHome();
+    const hub = await startHubServer({ homeDir, port: 0 });
+    activeHubs.push(hub);
+    const statePath = path.join(homeDir, "agentapi-state.json");
+    writeFileSync(statePath, JSON.stringify({ conversations: {
+      verified: { parentConversationId: "", nestingDepth: 0 },
+      "missing-parent": { nestingDepth: 0 },
+      "invalid-depth": { parentConversationId: "", nestingDepth: "0" },
+    } }));
+    startSidecar(homeDir, hub.port, { FAKE_AGENTAPI_STATE: statePath });
+    const send = (session_id: string) => fetch(`http://127.0.0.1:${hub.port}/send`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${hub.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ session_id, harness: "antigravity", message: "test" }),
+    });
+    await observe(async () => (await send("verified")).status, (status) => status === 200);
+    expect((await send("missing-parent")).status).toBe(404);
+    expect((await send("invalid-depth")).status).toBe(404);
+  });
+
   test("Sidecar boots Hub via ensureHub, authenticates WS, filters subagents, serializes FIFO send-message with images, evicts stale sessions, and reconnects", async () => {
     const homeDir = makeTempHome();
     const assetDir = makeTempHome();
@@ -618,7 +760,7 @@ describe("Antigravity Hub & Plugin", () => {
         workspaceUris: ["file:///c%3A/Work/SidecarProj"],
         sendDelayMs: 60,
       },
-      "ag-cold-1": {
+      "--ag-cold-1": {
         parentConversationId: "",
         nestingDepth: 0,
         workspaceUris: ["file:///c:/Work/ColdProj"],
@@ -632,52 +774,31 @@ describe("Antigravity Hub & Plugin", () => {
 
     const port = await getFreePort();
     const hubEntry = path.resolve(import.meta.dir, "../../hub/src/server.ts");
-    const sidecarEntry = path.resolve(import.meta.dir, "../sidecars/bridge/main.mjs");
-
-    const sidecarProc = spawn("node", [sidecarEntry], {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-      env: {
-        ...process.env,
-        LIVE_PUSH_HOME: homeDir,
-        LIVE_PUSH_PORT: String(port),
-        LIVE_PUSH_BUN: process.execPath,
-        LIVE_PUSH_HUB_ENTRY: hubEntry,
-        LIVE_PUSH_RECONNECT_MIN_MS: "50",
-        LIVE_PUSH_RECONNECT_MAX_MS: "150",
-        ANTIGRAVITY_AGENTAPI_EXE: fakeAgentApiExe,
-        FAKE_AGENTAPI_STATE: statePath,
-        FAKE_AGENTAPI_LOG: logPath,
-      },
+    const sidecarProc = startSidecar(homeDir, port, {
+      LIVE_PUSH_BUN: process.execPath,
+      LIVE_PUSH_HUB_ENTRY: hubEntry,
+      FAKE_AGENTAPI_STATE: statePath,
+      FAKE_AGENTAPI_LOG: logPath,
     });
-    activeProcs.push(sidecarProc);
 
-    // Wait for sidecar to auto-start Hub and register as antigravity-worker
-    let token = "";
-    const deadline = Date.now() + 6000;
-    while (Date.now() < deadline) {
-      const tokenPath = path.join(homeDir, "token");
-      if (existsSync(tokenPath)) {
-        token = readFileSync(tokenPath, "utf8").trim();
-        try {
-          const probe = await fetch(`http://127.0.0.1:${port}/send`, {
-            method: "POST",
-            headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
-            body: JSON.stringify({ session_id: "probe-absent", harness: "antigravity", message: "ping" }),
-          });
-          // Once worker is connected, missing session returns 404 (not 409 offline)
-          if (probe.status === 404) {
-            break;
-          }
-        } catch {
-          // Hub still booting
-        }
-      }
-      await Bun.sleep(50);
-    }
-    expect(token.length).toBeGreaterThan(10);
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const tokenPath = path.join(homeDir, "token");
+    const hubStatePath = path.join(homeDir, "hub.json");
 
     try {
+      // Wait for the Sidecar to auto-start the Hub and register as antigravity-worker.
+      const token = await observe(async () => {
+        if (!existsSync(tokenPath)) return "";
+        const candidate = readFileSync(tokenPath, "utf8").trim();
+        const probe = await fetch(`${baseUrl}/send`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${candidate}`, "content-type": "application/json" },
+          body: JSON.stringify({ session_id: "probe-absent", harness: "antigravity", message: "ping" }),
+          signal: AbortSignal.timeout(500),
+        }).catch(() => null);
+        return probe?.status === 404 ? candidate : "";
+      }, Boolean);
+
       // Announce top-level + subagent
       await fetch(`http://127.0.0.1:${port}/internal/announce`, {
         method: "POST",
@@ -706,7 +827,7 @@ describe("Antigravity Hub & Plugin", () => {
           body: JSON.stringify({
             session_id: "ag-top-1",
             title: "First Wake",
-            message: "msg-1",
+            message: "--title=literal",
             images: [imgPath],
           }),
         }),
@@ -722,11 +843,11 @@ describe("Antigravity Hub & Plugin", () => {
       expect(sendA.status).toBe(200);
       expect(sendB.status).toBe(200);
 
-      // Cold-start On-Demand Verification via Sidecar
+      // Cold-start On-Demand Verification, with an operand that needs the option separator.
       const coldSend = await fetch(`http://127.0.0.1:${port}/send`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify({ session_id: "ag-cold-1", message: "cold-msg" }),
+        body: JSON.stringify({ session_id: "--ag-cold-1", message: "cold-msg" }),
       });
       expect(coldSend.status).toBe(200);
 
@@ -739,9 +860,10 @@ describe("Antigravity Hub & Plugin", () => {
       );
       expect(topSends).toHaveLength(2);
       expect(topSends[0].title).toBe("First Wake");
-      expect(String(topSends[0].content)).toContain("msg-1");
-      expect(String(topSends[0].content)).toContain(imgPath);
-      expect(String(topSends[0].content)).toContain("read_file");
+      expect(topSends[0].content).toBe(`--title=literal\n\nAttached image files (inspect via read_file):\n- ${imgPath}`);
+      expect(topSends[0].argv).toEqual([
+        "agentapi", "send-message", "--title=First Wake", "--", "ag-top-1", topSends[0].content,
+      ]);
       expect(String(topSends[1].content)).toContain("msg-2");
       // FIFO guarantee: second call starts at or after first finished
       expect(Number(topSends[1].startedAt)).toBeGreaterThanOrEqual(Number(topSends[0].finishedAt));
@@ -751,15 +873,15 @@ describe("Antigravity Hub & Plugin", () => {
         expect((entry.argv as string[])[0]).toBe("agentapi");
       }
 
-      // Stale eviction: mark ag-cold-1 missing in fake agentapi -> 502 + evicted from /sessions
+      // Stale eviction: the fake agentapi reports the previously verified conversation missing.
       writeState({
         "ag-top-1": { parentConversationId: "", nestingDepth: 0, workspaceUris: ["file:///c:/Work/SidecarProj"] },
-        "ag-cold-1": { parentConversationId: "", nestingDepth: 0, sendMissing: true },
+        "--ag-cold-1": { parentConversationId: "", nestingDepth: 0, sendMissing: true },
       });
       const staleRes = await fetch(`http://127.0.0.1:${port}/send`, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify({ session_id: "ag-cold-1", message: "after close" }),
+        body: JSON.stringify({ session_id: "--ag-cold-1", message: "after close" }),
       });
       expect(staleRes.status).toBe(502);
 
@@ -798,10 +920,17 @@ describe("Antigravity Hub & Plugin", () => {
       }
       expect(reconnected).toBe(true);
     } finally {
-      await fetch(`http://127.0.0.1:${port}/internal/shutdown`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {});
+      // Stop the reconnecting parent before shutting down its detached Hub.
+      await stopProcess(sidecarProc);
+      if (existsSync(hubStatePath) && existsSync(tokenPath)) {
+        const token = readFileSync(tokenPath, "utf8").trim();
+        await fetch(`${baseUrl}/internal/shutdown`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(500),
+        }).catch(() => null);
+        await observe(() => existsSync(hubStatePath), (exists) => !exists);
+      }
     }
   }, 15_000);
 
@@ -821,6 +950,7 @@ describe("Antigravity Hub & Plugin", () => {
             ...extraEnv,
           },
         });
+        trackProcess(child);
         let stdout = "";
         child.stdout.on("data", (chunk) => {
           stdout += String(chunk);
@@ -917,6 +1047,14 @@ describe("Antigravity Hub & Plugin", () => {
     await Bun.sleep(40);
     expect(metaCallsHub1).toBe(2);
 
+    const invalidPort = await runHook(
+      JSON.stringify({ conversationId: "c-invalid-port", hookEventName: "SessionStart" }),
+      { LIVE_PUSH_PORT: "0" },
+    );
+    expect(invalidPort.code).toBe(0);
+    expect(invalidPort.stdout).toBe("{}");
+    expect(metaCallsHub1).toBe(2);
+
     agWs1.close();
     await hub1.stop();
     activeHubs.pop();
@@ -933,7 +1071,7 @@ describe("Antigravity Hub & Plugin", () => {
         LIVE_PUSH_PORT: String(port2),
       },
     });
-    activeProcs.push(hub2Proc);
+    trackProcess(hub2Proc);
 
     let hub2Ready = false;
     const waitDeadline = Date.now() + 3000;

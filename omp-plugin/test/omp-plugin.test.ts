@@ -2,9 +2,11 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { probeHealthz, type EnsureHubOptions, type EnsureHubResult } from "../../hub/src/ensure-hub";
 import { startHubServer, type HubServerHandle } from "../../hub/src/server";
 import {
   createLivePushExtension,
+  type LivePushExtensionOptions,
   type OmpExtensionAPI,
   type OmpExtensionContext,
   type OmpRootOwner,
@@ -150,6 +152,37 @@ async function waitFor<T>(fn: () => Promise<T | null | false>, timeoutMs = 3000)
   throw new Error(`Timed out waiting after ${timeoutMs}ms`);
 }
 
+async function listSessionIds(hub: HubServerHandle): Promise<string[]> {
+  const response = await fetch(`http://127.0.0.1:${hub.port}/sessions?harness=omp`, {
+    headers: { Authorization: `Bearer ${hub.token}` },
+  });
+  const data = (await response.json()) as { sessions: Array<{ session_id: string }> };
+  return data.sessions.map(({ session_id }) => session_id);
+}
+
+// A test worker may lose its Hub during teardown. Never let it start a detached
+// Hub that would outlive the fixture and hold its Windows state directory open.
+async function probeOnlyEnsureHub({ port }: EnsureHubOptions = {}): Promise<EnsureHubResult> {
+  const health = port ? await probeHealthz(port) : null;
+  if (!health) throw new Error("Fixture Hub unavailable");
+  return { ok: true, started: false, health };
+}
+
+async function setupLifecycle(options: LivePushExtensionOptions = {}) {
+  const homeDir = makeTempDir();
+  const hub = await startHubServer({ homeDir, port: 0 });
+  activeHubs.push(hub);
+  const harness = createFakeOmpHarness();
+  createLivePushExtension({
+    homeDir,
+    port: hub.port,
+    ownerRegistry: new Map<string, OmpRootOwner>(),
+    ensureHubFn: probeOnlyEnsureHub,
+    ...options,
+  })(harness.pi);
+  return { homeDir, hub, harness };
+}
+
 afterEach(async () => {
   while (cleanups.length > 0) {
     await cleanups.pop()!();
@@ -174,6 +207,7 @@ describe("omp-plugin extension", () => {
       homeDir,
       port: hub.port,
       ownerRegistry,
+      ensureHubFn: probeOnlyEnsureHub,
       reconnectBaseMs: 50,
       reconnectMaxMs: 200,
     });
@@ -216,10 +250,9 @@ describe("omp-plugin extension", () => {
     activeHubs.push(hub);
 
     let ensureCalls = 0;
-    const trackingEnsureHub: typeof import("../../hub/src/ensure-hub").ensureHub = async (opts) => {
+    const trackingEnsureHub: typeof probeOnlyEnsureHub = async (opts) => {
       ensureCalls++;
-      const { ensureHub } = await import("../../hub/src/ensure-hub");
-      return ensureHub(opts);
+      return probeOnlyEnsureHub(opts);
     };
 
     const ownerRegistry = new Map<string, OmpRootOwner>();
@@ -305,6 +338,7 @@ describe("omp-plugin extension", () => {
       homeDir,
       port: hub.port,
       ownerRegistry: new Map<string, OmpRootOwner>(),
+      ensureHubFn: probeOnlyEnsureHub,
     });
     ext(harness.pi);
 
@@ -383,6 +417,7 @@ describe("omp-plugin extension", () => {
       homeDir,
       port: hub.port,
       ownerRegistry: new Map<string, OmpRootOwner>(),
+      ensureHubFn: probeOnlyEnsureHub,
     });
     ext(harness.pi);
 
@@ -488,6 +523,7 @@ describe("omp-plugin extension", () => {
       homeDir,
       port: hub.port,
       ownerRegistry: new Map<string, OmpRootOwner>(),
+      ensureHubFn: probeOnlyEnsureHub,
     });
     ext(harness.pi);
 
@@ -531,6 +567,180 @@ describe("omp-plugin extension", () => {
     expect(notifications[1].message).toContain(`127.0.0.1:${hub.port}`);
   });
 
+  test("backs off after rejected first-frame auth and recovers when the token is repaired", async () => {
+    const { homeDir, hub, harness } = await setupLifecycle({ reconnectBaseMs: 20, reconnectMaxMs: 60 });
+    const tokenPath = path.join(homeDir, "token");
+    writeFileSync(tokenPath, `${"0".repeat(64)}\n`);
+    const timeoutDelays: number[] = [];
+    const { ctx } = createFakeContext({ sessionManager: new FakeSessionManager("auth-recovery"), timeoutDelays });
+    cleanups.push(() => harness.emit("session_shutdown", {}, ctx));
+
+    await harness.emit("session_start", {}, ctx);
+    await waitFor(async () => timeoutDelays.length >= 3);
+    expect(timeoutDelays.slice(0, 3)).toEqual([20, 40, 60]);
+    expect(await listSessionIds(hub)).toEqual([]);
+
+    writeFileSync(tokenPath, `${hub.token}\n`);
+    await waitFor(async () => (await listSessionIds(hub)).includes("auth-recovery"));
+  });
+
+  test("shuts down the owning manager even if its transcript is gone, then admits a fresh root", async () => {
+    const { hub, harness } = await setupLifecycle();
+    const manager = new FakeSessionManager("outgoing-root");
+    const { ctx } = createFakeContext({ sessionManager: manager });
+    const { ctx: freshCtx } = createFakeContext({ sessionManager: new FakeSessionManager("fresh-root") });
+    cleanups.push(() => harness.emit("session_shutdown", {}, freshCtx));
+    cleanups.push(() => {
+      manager.getSessionId = () => "outgoing-root";
+      return harness.emit("session_shutdown", {}, ctx);
+    });
+
+    await harness.emit("session_start", {}, ctx);
+    await waitFor(async () => (await listSessionIds(hub)).includes("outgoing-root"));
+    manager.getSessionId = () => {
+      throw new Error("transcript disposed");
+    };
+    await harness.emit("session_shutdown", {}, ctx);
+    await waitFor(async () => (await listSessionIds(hub)).length === 0);
+
+    await harness.emit("session_start", {}, freshCtx);
+    await waitFor(async () => (await listSessionIds(hub)).includes("fresh-root"));
+  });
+
+  test("cancels a pending retry through the host scheduler without restarting on session switch", async () => {
+    let ensureCalls = 0;
+    const { harness } = await setupLifecycle({
+      ensureHubFn: async () => {
+        ensureCalls++;
+        throw new Error("Hub unavailable");
+      },
+    });
+    const manager = new FakeSessionManager("retry-root");
+    const { ctx } = createFakeContext({ sessionManager: manager });
+    const pending = new Set<NodeJS.Timeout>();
+    const host = {
+      ...ctx,
+      setTimeout(fn: () => void) {
+        // Use a real host handle without waiting on it; shutdown must deregister it.
+        const timer = setTimeout(fn, 60_000);
+        pending.add(timer);
+        return timer;
+      },
+      clearTimer(timer: NodeJS.Timeout) {
+        pending.delete(timer);
+        clearTimeout(timer);
+      },
+    };
+    cleanups.push(() => {
+      for (const timer of pending) clearTimeout(timer);
+    });
+    cleanups.push(() => harness.emit("session_shutdown", {}, host));
+
+    await harness.emit("session_start", {}, host);
+    await waitFor(async () => pending.size === 1);
+    manager.setSession("switched-during-retry");
+    await harness.emit("session_switch", { type: "session_switch", reason: "new" }, host);
+    const attemptsBeforeShutdown = ensureCalls;
+
+    await harness.emit("session_shutdown", {}, host);
+    expect(pending.size).toBe(0);
+    expect(attemptsBeforeShutdown).toBe(1);
+  });
+
+  test("excludes a nested transcript even when it is observed before any root lifecycle event", async () => {
+    const { homeDir, hub, harness } = await setupLifecycle();
+    const rootFile = path.join(homeDir, "parent.jsonl");
+    writeFileSync(rootFile, "");
+    const { ctx: childCtx } = createFakeContext({
+      sessionManager: new FakeSessionManager("nested-first", path.join(homeDir, "parent", "child.jsonl")),
+    });
+    const { ctx: rootCtx } = createFakeContext({
+      sessionManager: new FakeSessionManager("real-root", rootFile),
+    });
+    cleanups.push(() => harness.emit("session_shutdown", {}, childCtx));
+    cleanups.push(() => harness.emit("session_shutdown", {}, rootCtx));
+
+    await harness.emit("session_start", {}, childCtx);
+    await harness.emit("session_start", {}, rootCtx);
+    await waitFor(async () => (await listSessionIds(hub)).includes("real-root"));
+    expect(await listSessionIds(hub)).toEqual(["real-root"]);
+  });
+
+  test("withdraws the old route when an owning transcript branches into excluded provenance", async () => {
+    const { hub, harness } = await setupLifecycle();
+    const manager = new FakeSessionManager("eligible-root", "C:/sessions/root.jsonl");
+    const { ctx } = createFakeContext({ sessionManager: manager });
+    cleanups.push(() => {
+      manager.getHeader = () => ({});
+      return harness.emit("session_shutdown", {}, ctx);
+    });
+    await harness.emit("session_start", {}, ctx);
+    await waitFor(async () => (await listSessionIds(hub)).includes("eligible-root"));
+
+    manager.setSession("branched", "C:/sessions/branched.jsonl");
+    manager.getHeader = () => ({ parentSession: "eligible-root" });
+    await harness.emit("session_branch", { type: "session_branch", reason: "branch" }, ctx);
+    await waitFor(async () => (await listSessionIds(hub)).length === 0);
+
+    manager.setSession("new-root", "C:/sessions/new.jsonl");
+    manager.getHeader = () => ({});
+    await harness.emit("session_switch", { type: "session_switch", reason: "new" }, ctx);
+    await waitFor(async () => (await listSessionIds(hub)).includes("new-root"));
+  });
+
+  test("reports an invalid client port in-session without trying to start the Hub", async () => {
+    let ensureCalls = 0;
+    const { harness } = await setupLifecycle({
+      port: 0,
+      ensureHubFn: async () => {
+        ensureCalls++;
+        throw new Error("must not be called");
+      },
+    });
+    const { ctx, notifications } = createFakeContext({ sessionManager: new FakeSessionManager("invalid-port") });
+    cleanups.push(() => harness.emit("session_shutdown", {}, ctx));
+
+    await harness.emit("session_start", {}, ctx);
+    await harness.runCommand("live-push-id", "", ctx);
+    expect(ensureCalls).toBe(0);
+    expect(notifications[0]?.message).toContain("invalid");
+    expect(notifications[0]?.message).toContain("invalid-port");
+  });
+
+  test("acknowledges delivery on the native message start instead of waiting for the turn to finish", async () => {
+    const { hub, harness } = await setupLifecycle();
+    const { ctx } = createFakeContext({ sessionManager: new FakeSessionManager("slow-turn") });
+    cleanups.push(() => harness.emit("session_shutdown", {}, ctx));
+    await harness.emit("session_start", {}, ctx);
+    await waitFor(async () => (await listSessionIds(hub)).includes("slow-turn"));
+
+    const turn = Promise.withResolvers<void>();
+    const submitted = Promise.withResolvers<void>();
+    const startMessage = Promise.withResolvers<void>();
+    harness.pi.sendUserMessage = async (content) => {
+      submitted.resolve();
+      await startMessage.promise;
+      await harness.emit("message_start", {
+        type: "message_start",
+        message: { role: "user", attribution: "agent", content },
+      }, ctx);
+      await turn.promise;
+    };
+    const response = fetch(`http://127.0.0.1:${hub.port}/send`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${hub.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: "slow-turn", message: "Hold the turn", timeout_ms: 700 }),
+    });
+    try {
+      await submitted.promise;
+      startMessage.resolve();
+      expect((await response).status).toBe(200);
+    } finally {
+      startMessage.resolve();
+      turn.resolve();
+    }
+  });
+
   test("reconnects with exponential backoff via ctx.setTimeout after Hub restart and recovers POST /send", async () => {
     const homeDir = makeTempDir();
     const hub1 = await startHubServer({ homeDir, port: 0 });
@@ -538,13 +748,12 @@ describe("omp-plugin extension", () => {
     activeHubs.push(hub1);
 
     let failCount = 2;
-    const realEnsureHub = (await import("../../hub/src/ensure-hub")).ensureHub;
-    const flakyEnsureHub: typeof realEnsureHub = async (opts) => {
+    const flakyEnsureHub: typeof probeOnlyEnsureHub = async (opts) => {
       if (failCount > 0) {
         failCount--;
         throw new Error("simulated hub startup failure");
       }
-      return realEnsureHub(opts);
+      return probeOnlyEnsureHub(opts);
     };
 
     const timeoutDelays: number[] = [];

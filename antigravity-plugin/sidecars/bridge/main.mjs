@@ -3,10 +3,11 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { MessageChannel } from "node:worker_threads";
+import { DEFAULT_HUB_PORT, readConfiguredHubPort } from "../../hub-port.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_HUB_HOST = "127.0.0.1";
-const DEFAULT_HUB_PORT = 17321;
 
 function nonEmpty(value) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
@@ -14,17 +15,6 @@ function nonEmpty(value) {
 
 function resolveLivePushHome() {
   return nonEmpty(process.env.LIVE_PUSH_HOME) ?? join(homedir(), ".live-push");
-}
-
-function resolveHubPort() {
-  const raw = nonEmpty(process.env.LIVE_PUSH_PORT);
-  if (raw !== undefined) {
-    const parsed = Number.parseInt(raw, 10);
-    if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 65535) {
-      return parsed;
-    }
-  }
-  return DEFAULT_HUB_PORT;
 }
 
 function readJsonSafe(filePath) {
@@ -197,10 +187,7 @@ async function queryConversationMetadata(sessionId) {
     };
   }
 
-  const parentConversationId =
-    typeof meta.parentConversationId === "string" ? meta.parentConversationId : "";
-  const nestingDepth = typeof meta.nestingDepth === "number" ? meta.nestingDepth : 0;
-  const isTopLevel = parentConversationId === "" && nestingDepth === 0;
+  const isTopLevel = meta.parentConversationId === "" && meta.nestingDepth === 0;
   const workspacePaths = extractWorkspacePaths(meta);
   const projectId =
     typeof meta.projectId === "string"
@@ -230,7 +217,7 @@ async function deliverViaAgentApi(msg) {
   if (typeof msg.title === "string" && msg.title.trim().length > 0) {
     subArgs.push(`--title=${msg.title}`);
   }
-  subArgs.push(msg.session_id, content);
+  subArgs.push("--", msg.session_id, content);
 
   const { err, stdout, stderr } = await execAgentApi(subArgs, 30_000);
   const parsed = parseJsonSafe(stdout);
@@ -250,8 +237,8 @@ function sendJson(ws, payload) {
 }
 
 async function startSidecar() {
+  const port = readConfiguredHubPort() ?? DEFAULT_HUB_PORT;
   const homeDir = resolveLivePushHome();
-  const port = resolveHubPort();
   const minBackoffMs = Number.parseInt(process.env.LIVE_PUSH_RECONNECT_MIN_MS ?? "", 10) || 500;
   const maxBackoffMs = Number.parseInt(process.env.LIVE_PUSH_RECONNECT_MAX_MS ?? "", 10) || 5000;
 
@@ -259,6 +246,7 @@ async function startSidecar() {
   let currentWs = null;
   let reconnectTimer = null;
   let stopped = false;
+  let preemptionHold = null;
   const sendQueues = new Map();
 
   function enqueueSend(sessionId, task) {
@@ -292,9 +280,10 @@ async function startSidecar() {
 
       const ws = new WebSocket(`ws://${DEFAULT_HUB_HOST}:${port}/register`);
       currentWs = ws;
+      let opened = false;
 
       ws.addEventListener("open", () => {
-        backoffMs = minBackoffMs;
+        opened = true;
         sendJson(ws, { type: "auth", token });
         sendJson(ws, { type: "register", role: "antigravity-worker", pid: process.pid });
       });
@@ -359,16 +348,19 @@ async function startSidecar() {
         }
       });
 
-      ws.addEventListener("close", () => {
-        if (currentWs === ws) currentWs = null;
-        scheduleReconnect();
-      });
-
-      ws.addEventListener("error", () => {
-        // close event will schedule reconnect; guard here if close doesn't fire
-        if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
-          scheduleReconnect();
+      ws.addEventListener("close", ({ code }) => {
+        if (currentWs !== ws) return;
+        currentWs = null;
+        if (code === 4000) {
+          // The supervisor restarts exited processes; stay dormant after yielding to a replacement.
+          stopped = true;
+          preemptionHold = new MessageChannel();
+          preemptionHold.port1.ref();
+          return;
         }
+        // Open only confirms the upgrade. A rejected first-frame auth must not reset backoff.
+        if (opened && code !== 4001) backoffMs = minBackoffMs;
+        scheduleReconnect();
       });
     } catch {
       scheduleReconnect();
@@ -381,6 +373,8 @@ async function startSidecar() {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    preemptionHold?.port1.close();
+    preemptionHold?.port2.close();
     if (currentWs) {
       try {
         currentWs.close(1000, "sidecar_shutdown");
@@ -397,4 +391,7 @@ async function startSidecar() {
   await connectOnce();
 }
 
-void startSidecar();
+void startSidecar().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exitCode = 1;
+});

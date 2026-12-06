@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { connect as netConnect, type Socket } from "node:net";
 import { tmpdir, userInfo } from "node:os";
@@ -162,6 +163,9 @@ describe("Hub HTTP & lifecycle", () => {
     });
     expect(badAuthRes.status).toBe(401);
 
+    const plainRegister = await fetch(`http://127.0.0.1:${hub.port}/register`);
+    expect(plainRegister.status).toBe(401);
+
     // Authorized GET /sessions succeeds
     const sessionsRes = await fetch(`http://127.0.0.1:${hub.port}/sessions`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -185,6 +189,29 @@ describe("Hub HTTP & lifecycle", () => {
     // Allow asynchronous stop completion
     await Bun.sleep(50);
     expect(existsSync(hubJsonPath)).toBe(false);
+  });
+
+  test.skipIf(process.platform !== "win32")("restricts a reused token with an explicit Everyone ACE to the current Windows user", async () => {
+    const homeDir = makeTempHome();
+    const tokenPath = path.join(homeDir, "token");
+    const token = randomBytes(32).toString("hex");
+    writeFileSync(tokenPath, `${token}\n`, "utf8");
+    const grant = Bun.spawnSync(["icacls", tokenPath, "/grant", "*S-1-1-0:(R)"]);
+    expect(grant.exitCode).toBe(0);
+
+    const hub = await startHubServer({ homeDir, port: 0 });
+    activeHubs.push(hub);
+    expect(hub.token).toBe(token);
+    const check = Bun.spawnSync(
+      ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `
+        $acl = Get-Acl -LiteralPath $env:LIVE_PUSH_TEST_TOKEN
+        $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+        if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or $rules[0].IdentityReference.Value -ne $sid) { exit 1 }
+      `],
+      { env: { ...process.env, LIVE_PUSH_TEST_TOKEN: tokenPath } },
+    );
+    expect(check.exitCode).toBe(0);
   });
 
   test("hub.log never records token or message bodies and rotates once to hub.log.1 at 1 MiB", async () => {
@@ -240,6 +267,96 @@ describe("Hub HTTP & lifecycle", () => {
     expect(currentText).not.toContain("PRIVATE_MESSAGE_BODY_DO_NOT_LOG");
     expect(rotatedText).not.toContain("super-secret-token-value");
     expect(rotatedText).not.toContain("PRIVATE_MESSAGE_BODY_DO_NOT_LOG");
+  });
+
+  test("an oversized registration cannot exceed the Hub diagnostic log cap", async () => {
+    const homeDir = makeTempHome();
+    const hub = await startHubServer({ homeDir, port: 0, maxLogBytes: 1024 });
+    activeHubs.push(hub);
+    const ws = new WebSocket(`ws://127.0.0.1:${hub.port}/register`);
+    await waitForWsOpen(ws);
+    ws.send(JSON.stringify({ type: "auth", token: hub.token }));
+    ws.send(JSON.stringify({
+      type: "register",
+      role: "omp-session",
+      session_id: "s".repeat(2048),
+    }));
+
+    const logPath = path.join(homeDir, "hub.log");
+    const deadline = Date.now() + 1000;
+    while (!readFileSync(logPath, "utf8").includes("omp_session_registered")) {
+      if (Date.now() >= deadline) throw new Error("registration was not logged");
+      await Bun.sleep(10);
+    }
+    expect(statSync(logPath).size).toBeLessThanOrEqual(1024);
+    ws.close();
+  });
+
+  test("silent WebSocket eviction follows its idle deadline, not the next ping", async () => {
+    const hub = await startHubServer({ homeDir: makeTempHome(), port: 0, heartbeatPingMs: 3000, heartbeatTimeoutMs: 100 });
+    activeHubs.push(hub);
+    const silent = await openSilentRawWs(hub.port, hub.token);
+    try {
+      // Observe the actual TCP close: a fake clock cannot drive Bun's socket.
+      const result = await Promise.race([
+        once(silent, "close").then(() => true),
+        Bun.sleep(1000).then(() => false),
+      ]);
+      expect(result).toBe(true);
+    } finally {
+      silent.destroy();
+    }
+  });
+
+  test("a full Hub accepts a duplicate replacement without admitting another active session", async () => {
+    const hub = await startHubServer({ homeDir: makeTempHome(), port: 0, maxConnections: 1 });
+    activeHubs.push(hub);
+    const url = `ws://127.0.0.1:${hub.port}/register`;
+    const register = (ws: WebSocket, id: string, cwd: string) => {
+      ws.send(JSON.stringify({ type: "auth", token: hub.token }));
+      ws.send(JSON.stringify({ type: "register", role: "omp-session", session_id: id, cwd }));
+    };
+    const sessions = async (): Promise<Array<{ session_id: string; cwd: string }>> => {
+      const res = await fetch(`http://127.0.0.1:${hub.port}/sessions`, {
+        headers: { Authorization: `Bearer ${hub.token}` },
+      });
+      return (await res.json()).sessions;
+    };
+    const original = new WebSocket(url);
+    await waitForWsOpen(original);
+    register(original, "owned", "C:/original");
+    const deadline = Date.now() + 1000;
+    while (!(await sessions()).length) {
+      if (Date.now() >= deadline) throw new Error("original session did not register");
+      await Bun.sleep(10);
+    }
+
+    const distinct = new WebSocket(url);
+    const distinctClosed = waitForWsClose(distinct);
+    await waitForWsOpen(distinct);
+    register(distinct, "different", "C:/different");
+    expect(await distinctClosed).toEqual({ code: 4008, reason: "too_many_connections" });
+
+    const originalClosed = waitForWsClose(original);
+    const replacement = new WebSocket(url);
+    await waitForWsOpen(replacement);
+    register(replacement, "owned", "C:/new");
+    expect(await originalClosed).toEqual({ code: 4000, reason: "preempted" });
+    expect(await sessions()).toEqual([expect.objectContaining({ session_id: "owned", cwd: "c:/new" })]);
+    replacement.close();
+  });
+
+  test.each(["malformed text", "binary JSON"])("WS /register rejects %s as the first auth frame", async (kind) => {
+    const hub = await startHubServer({ homeDir: makeTempHome(), port: 0, authTimeoutMs: 100 });
+    activeHubs.push(hub);
+    const ws = new WebSocket(`ws://127.0.0.1:${hub.port}/register`);
+    await waitForWsOpen(ws);
+    const closed = waitForWsClose(ws);
+    const auth = JSON.stringify({ type: "auth", token: hub.token });
+    ws.send(kind === "malformed text" ? "{not-json" : new TextEncoder().encode(auth));
+    ws.send(auth);
+    const result = await Promise.race([closed, Bun.sleep(500).then(() => null)]);
+    expect(result?.code).toBe(4001);
   });
 
   test("WS /register supports dual auth (header & first-frame), closes unauthenticated sockets after timeout, and filters GET /sessions with Windows workspace normalization", async () => {
@@ -381,6 +498,8 @@ describe("Hub HTTP & lifecycle", () => {
         role: "omp-session",
         session_id: "dup-session",
         cwd: "C:\\work\\two",
+        workspace_paths: ["C:/prior-workspace"],
+        pid: 1234,
       }),
     );
     const omp1Closed = await omp1ClosedPromise;
@@ -397,29 +516,38 @@ describe("Hub HTTP & lifecycle", () => {
     expect(afterDup.sessions[0].cwd).toBe("c:/work/two");
     const initialActiveAt = afterDup.sessions[0].last_active_at;
 
-    // 2. Atomic session_update replaces old session_id and updates last_active_at
-    await Bun.sleep(15);
-    omp2.send(
-      JSON.stringify({
-        type: "session_update",
-        session_id: "renamed-session",
-        cwd: "C:\\work\\two-updated",
-        title: "New Title",
-      }),
-    );
-    await Bun.sleep(25);
-    const afterUpdate = (await (
-      await fetch(`http://127.0.0.1:${hub.port}/sessions`, {
+    // A partial update can retain workspace metadata for the same conversation.
+    omp2.send(JSON.stringify({ type: "session_update", session_id: "dup-session", title: "Prior Title" }));
+    const getSummaries = async (): Promise<Array<{
+      session_id: string; cwd: string; workspace_paths: string[]; title?: string; pid?: number; last_active_at: string;
+    }>> => {
+      const res = await fetch(`http://127.0.0.1:${hub.port}/sessions`, {
         headers: { Authorization: `Bearer ${hub.token}` },
-      })
-    ).json()) as {
-      sessions: Array<{ session_id: string; cwd: string; title?: string; last_active_at: string }>;
+      });
+      return (await res.json()).sessions;
     };
-    expect(afterUpdate.sessions).toHaveLength(1);
-    expect(afterUpdate.sessions[0].session_id).toBe("renamed-session");
-    expect(afterUpdate.sessions[0].cwd).toBe("c:/work/two-updated");
-    expect(afterUpdate.sessions[0].title).toBe("New Title");
-    expect(afterUpdate.sessions[0].last_active_at >= initialActiveAt).toBe(true);
+    const readyDeadline = Date.now() + 1000;
+    let partial = await getSummaries();
+    while (partial[0]?.title !== "Prior Title") {
+      if (Date.now() >= readyDeadline) throw new Error("partial session_update was not applied");
+      partial = await getSummaries();
+    }
+    expect(partial[0].workspace_paths).toEqual(["c:/prior-workspace"]);
+
+    // Replacing the Native Session ID must not inherit the prior conversation's metadata.
+    omp2.send(JSON.stringify({ type: "session_update", session_id: "renamed-session" }));
+    const switchDeadline = Date.now() + 1000;
+    let switched = await getSummaries();
+    while (switched[0]?.session_id !== "renamed-session") {
+      if (Date.now() >= switchDeadline) throw new Error("session switch was not applied");
+      switched = await getSummaries();
+    }
+    expect(switched).toHaveLength(1);
+    expect(switched[0].cwd).toBe("");
+    expect(switched[0].workspace_paths).toEqual([]);
+    expect(switched[0].title).toBeUndefined();
+    expect(switched[0].pid).toBe(1234);
+    expect(switched[0].last_active_at >= initialActiveAt).toBe(true);
 
     // 3. Preempt duplicate antigravity-worker
     const ag1 = new WebSocket(`ws://127.0.0.1:${hub.port}/register`);
@@ -443,7 +571,7 @@ describe("Hub HTTP & lifecycle", () => {
 
     const capFourth = new WebSocket(`ws://127.0.0.1:${hub.port}/register`);
     const capFourthClosed = await waitForWsClose(capFourth);
-    expect([1008, 4008, 1002, 1006]).toContain(capFourthClosed.code);
+    expect(capFourthClosed).toEqual({ code: 4008, reason: "too_many_connections" });
     capThird.close();
     await Bun.sleep(25);
 
@@ -599,7 +727,7 @@ describe("Hub HTTP & lifecycle", () => {
               type: "ack",
               request_id: msg.request_id,
               ok: false,
-              error: "session busy rejected",
+              error: `session busy rejected ${String(msg.message)}`,
             }),
           );
         } else if (nextMode === "disconnect") {
@@ -614,7 +742,7 @@ describe("Hub HTTP & lifecycle", () => {
       session_id: "omp-send-1",
       message: secretMessage,
       title: "Clarify",
-      images: [validPng, validWebp],
+      images: [path.relative(process.cwd(), validPng), validWebp],
       deliver_as: "auto",
       timeout_ms: 2000,
     });
@@ -645,12 +773,13 @@ describe("Hub HTTP & lifecycle", () => {
 
     // 502 worker ack failure
     nextMode = "fail";
-    const failRes = await postSend({ session_id: "omp-send-1", message: "try 2" });
+    const failRes = await postSend({ session_id: "omp-send-1", message: secretMessage });
     expect(failRes.status).toBe(502);
     const failBody = (await failRes.json()) as { ok: boolean; error: string; detail: string };
     expect(failBody.ok).toBe(false);
     expect(failBody.error).toBe("delivery_failed");
     expect(failBody.detail).toContain("session busy rejected");
+    expect(readFileSync(path.join(homeDir, "hub.log"), "utf8")).not.toContain(secretMessage);
 
     // 504 timeout
     nextMode = "timeout";
@@ -673,6 +802,34 @@ describe("Hub HTTP & lifecycle", () => {
     const dcBody = (await dcRes.json()) as { ok: boolean; error: string };
     expect(dcBody.error).toBe("delivery_failed");
   });
+
+  test("Wake Request timeout exceeds Bun's default 10-second request idle limit", async () => {
+    const homeDir = makeTempHome();
+    const hub = await startHubServer({ homeDir, port: 0 });
+    activeHubs.push(hub);
+    const ws = new WebSocket(`ws://127.0.0.1:${hub.port}/register`);
+    await waitForWsOpen(ws);
+    ws.send(JSON.stringify({ type: "auth", token: hub.token }));
+    ws.send(JSON.stringify({ type: "register", role: "omp-session", session_id: "slow-session" }));
+
+    const baseUrl = `http://127.0.0.1:${hub.port}`;
+    // Exercise Bun's actual HTTP idle timeout; the JavaScript fake clock cannot advance it.
+    const headers = { Authorization: `Bearer ${hub.token}`, "content-type": "application/json" };
+    const deadline = Date.now() + 1000;
+    while (!(await (await fetch(`${baseUrl}/sessions`, { headers })).json()).sessions.length) {
+      if (Date.now() >= deadline) throw new Error("slow-session did not register");
+      await Bun.sleep(10);
+    }
+    const res = await fetch(`${baseUrl}/send`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ session_id: "slow-session", message: "slow Wake Request", timeout_ms: 10_500 }),
+      signal: AbortSignal.timeout(13_000),
+    });
+    expect(res.status).toBe(504);
+    expect(await res.json()).toEqual({ ok: false, error: "timeout" });
+    ws.close();
+  }, 15_000);
 
   test("exposes clean extension hooks for downstream Antigravity announce and routing", async () => {
     const homeDir = makeTempHome();

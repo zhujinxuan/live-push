@@ -93,8 +93,8 @@ export async function probeHealthz(
 }
 
 export async function ensureHub(options: EnsureHubOptions = {}): Promise<EnsureHubResult> {
-  const homeDir = resolveLivePushHome(options.homeDir);
   const port = resolveHubPort(options.port);
+  const homeDir = resolveLivePushHome(options.homeDir);
   const host = DEFAULT_HUB_HOST;
   const probeTimeoutMs = options.probeTimeoutMs ?? 500;
   const pollTimeoutMs = options.pollTimeoutMs ?? 3000;

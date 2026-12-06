@@ -5,7 +5,10 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
@@ -13,6 +16,27 @@ import path from "node:path";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..", "..");
 const INSTALL_SCRIPT = path.join(REPO_ROOT, "scripts", "install.ps1");
+
+function runIsolatedInstall(livePushHome: string, pluginsDir: string) {
+  return Bun.spawnSync(
+    [
+      "powershell",
+      "-NoProfile",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      INSTALL_SCRIPT,
+      "-LivePushHome",
+      livePushHome,
+      "-AntigravityPluginsDir",
+      pluginsDir,
+      "-BunPath",
+      Bun.which("bun") ?? process.execPath,
+      "-SkipOmpLink",
+    ],
+    { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
+  );
+}
 
 const tempDirs: string[] = [];
 const spawnedHubs: Array<{ homeDir: string; port: number }> = [];
@@ -76,20 +100,12 @@ afterEach(async () => {
 });
 
 describe("scripts/install.ps1", () => {
-  test("wires omp & antigravity plugins, writes BOM-free runtime.json, prints sidecar instruction, and never modifies config.json", () => {
+  test("wires both plugins, writes BOM-free runtime.json, and only prints the manual sidecar instruction", () => {
     const sandbox = makeTempDir();
     const livePushHome = path.join(sandbox, "live-push-home");
     const geminiConfigDir = path.join(sandbox, "gemini-config");
     const pluginsDir = path.join(geminiConfigDir, "plugins");
     mkdirSync(geminiConfigDir, { recursive: true });
-
-    // Place a dummy config.json in the parent of AntigravityPluginsDir (~/.gemini/config/config.json equivalent)
-    const dummyConfigPath = path.join(geminiConfigDir, "config.json");
-    const originalConfigBytes = Buffer.from(
-      JSON.stringify({ theme: "dark", sidecars: { "other/plugin": { enabled: true } } }, null, 2) + "\n",
-      "utf8",
-    );
-    writeFileSync(dummyConfigPath, originalConfigBytes);
 
     // Create a fake omp shim (.cmd) that logs its arguments
     const shimDir = path.join(sandbox, "bin");
@@ -172,25 +188,24 @@ describe("scripts/install.ps1", () => {
     expect(stdout).toContain('sidecars["live-push/bridge"].enabled = true');
     expect(stdout).toContain("config.json");
 
-    // 5. Dummy config.json is byte-for-byte unmodified
-    const afterConfigBytes = readFileSync(dummyConfigPath);
-    expect(afterConfigBytes.equals(originalConfigBytes)).toBe(true);
+    // Installation only creates the plugins directory in this sandbox.
+    expect(readdirSync(geminiConfigDir)).toEqual(["plugins"]);
   });
 
-  test("reinforces user-private icacls on existing token and handles idempotent re-install safely", () => {
+  test("restricts an existing token to the current user and handles idempotent re-install safely", () => {
     const sandbox = makeTempDir();
     const livePushHome = path.join(sandbox, "live-push-home");
     const pluginsDir = path.join(sandbox, "gemini-config", "plugins");
     mkdirSync(livePushHome, { recursive: true });
 
-    // Create a token file with broad Everyone:(R) + inherited permissions
+    // Grant both a broad group and a foreign account on top of the inherited ACL.
     const tokenPath = path.join(livePushHome, "token");
     writeFileSync(tokenPath, "deadbeef".repeat(8) + "\n", "utf8");
-    const grantEveryone = Bun.spawnSync(["icacls", tokenPath, "/grant", "Everyone:(R)"], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(grantEveryone.exitCode).toBe(0);
+    const grant = Bun.spawnSync(
+      ["icacls", tokenPath, "/grant", "*S-1-1-0:(R)", "*S-1-5-19:(R)"],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    expect(grant.exitCode).toBe(0);
 
     const bunExe = Bun.which("bun") ?? process.execPath;
 
@@ -220,37 +235,34 @@ describe("scripts/install.ps1", () => {
     expect(first.stderr.toString("utf8")).toBe("");
     expect(first.exitCode).toBe(0);
 
-    // Verify icacls removed inheritance (I) and Everyone, leaving current user (R,W)
-    const aclProc = Bun.spawnSync(["icacls", tokenPath], { stdout: "pipe", stderr: "pipe" });
+    const aclProc = Bun.spawnSync(
+      [
+        "powershell", "-NoProfile", "-Command",
+        `
+          $acl = Get-Acl -LiteralPath $env:TEST_TOKEN_PATH -ErrorAction Stop
+          $rules = $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+          $expected = [System.Security.AccessControl.FileSystemRights]"Read, Write, Synchronize"
+          [pscustomobject]@{
+            protected = $acl.AreAccessRulesProtected
+            ruleCount = $rules.Count
+            currentUserReadWrite = ($rules[0].IdentityReference -eq $sid -and
+              $rules[0].AccessControlType -eq "Allow" -and $rules[0].FileSystemRights -eq $expected)
+          } | ConvertTo-Json -Compress
+        `,
+      ],
+      { env: { ...process.env, TEST_TOKEN_PATH: tokenPath }, stdout: "pipe", stderr: "pipe" },
+    );
+    expect(aclProc.stderr.toString("utf8")).toBe("");
     expect(aclProc.exitCode).toBe(0);
-    const aclOut = aclProc.stdout.toString("utf8");
-    expect(aclOut.toLowerCase()).toContain(userInfo().username.toLowerCase());
-    expect(aclOut).not.toContain("(I)");
-    expect(aclOut.toLowerCase()).not.toContain("everyone");
+    expect(JSON.parse(aclProc.stdout.toString("utf8"))).toEqual({
+      protected: true,
+      ruleCount: 1,
+      currentUserReadWrite: true,
+    });
 
     // Re-run install.ps1 idempotently when junction already exists
-    const second = Bun.spawnSync(
-      [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        INSTALL_SCRIPT,
-        "-LivePushHome",
-        livePushHome,
-        "-AntigravityPluginsDir",
-        pluginsDir,
-        "-BunPath",
-        bunExe,
-        "-SkipOmpLink",
-      ],
-      {
-        cwd: REPO_ROOT,
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
+    const second = runIsolatedInstall(livePushHome, pluginsDir);
     expect(second.stderr.toString("utf8")).toBe("");
     expect(second.exitCode).toBe(0);
 
@@ -258,6 +270,58 @@ describe("scripts/install.ps1", () => {
     expect(existsSync(path.join(REPO_ROOT, "antigravity-plugin", "plugin.json"))).toBe(true);
     expect(existsSync(path.join(pluginsDir, "live-push", "plugin.json"))).toBe(true);
   });
+
+  test.each(["dangling", "live"] as const)(
+    "replaces a %s Windows junction without removing its target contents",
+    (state) => {
+      const sandbox = makeTempDir();
+      const livePushHome = path.join(sandbox, "live-push-home");
+      const pluginsDir = path.join(sandbox, "plugins");
+      mkdirSync(pluginsDir);
+
+      const oldTargetDir = path.join(sandbox, "old-plugin");
+      const installedPluginDir = path.join(pluginsDir, "live-push");
+      mkdirSync(oldTargetDir);
+      writeFileSync(path.join(oldTargetDir, "keep.txt"), "old target contents");
+      symlinkSync(oldTargetDir, installedPluginDir, "junction");
+
+      const preservedDir = state === "dangling" ? path.join(sandbox, "moved-plugin") : oldTargetDir;
+      if (state === "dangling") {
+        renameSync(oldTargetDir, preservedDir);
+        expect(existsSync(installedPluginDir)).toBe(false);
+      }
+
+      const proc = runIsolatedInstall(livePushHome, pluginsDir);
+
+      expect(proc.stderr.toString("utf8")).toBe("");
+      expect(proc.exitCode).toBe(0);
+      expect(existsSync(path.join(installedPluginDir, "plugin.json"))).toBe(true);
+      expect(readFileSync(path.join(preservedDir, "keep.txt"), "utf8")).toBe("old target contents");
+    },
+  );
+
+  test.each(["directory", "file"] as const)(
+    "refuses to overwrite an unowned plugin %s before writing runtime state",
+    (kind) => {
+      const sandbox = makeTempDir();
+      const livePushHome = path.join(sandbox, "live-push-home");
+      const pluginsDir = path.join(sandbox, "plugins");
+      const installedPluginDir = path.join(pluginsDir, "live-push");
+      mkdirSync(pluginsDir);
+
+      const contentsPath =
+        kind === "directory" ? path.join(installedPluginDir, "keep.txt") : installedPluginDir;
+      if (kind === "directory") mkdirSync(installedPluginDir);
+      writeFileSync(contentsPath, "unowned contents");
+
+      const proc = runIsolatedInstall(livePushHome, pluginsDir);
+
+      expect(proc.exitCode).not.toBe(0);
+      expect(proc.stderr.toString("utf8")).toContain("Move it aside");
+      expect(readFileSync(contentsPath, "utf8")).toBe("unowned contents");
+      expect(existsSync(livePushHome)).toBe(false);
+    },
+  );
 
   test("ensureHub resolves bun_path and hub_entry from install.ps1 runtime.json even with a stripped PATH", async () => {
     const sandbox = makeTempDir();

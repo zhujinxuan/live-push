@@ -1,14 +1,15 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { readToken } from "../../hub/src/auth";
 import { ensureHub } from "../../hub/src/ensure-hub";
 import { resolveHubPort, resolveLivePushHome } from "../../hub/src/paths";
-import type { DeliveryMode } from "../../hub/src/types";
+import type { SessionSummary } from "../../hub/src/types";
 
 export interface OmpSessionManagerLike {
   getSessionId?: () => unknown;
   getSessionFile?: () => unknown;
-  getHeader?: () => { parentSession?: unknown; title?: unknown } | undefined;
+  getHeader?: () => { parentSession?: unknown; title?: unknown } | null | undefined;
   getSessionName?: () => unknown;
 }
 
@@ -18,8 +19,8 @@ export interface OmpExtensionContext {
   agent?: { kind?: unknown } | null;
   sessionManager?: OmpSessionManagerLike | null;
   isIdle?: () => boolean;
-  setTimeout?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
-  setInterval?: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
+  setTimeout?: (fn: () => void, ms: number) => NodeJS.Timeout;
+  clearTimer?: (timer: NodeJS.Timeout) => void;
   ui?: {
     notify?: (message: string, level?: string) => void;
   };
@@ -39,7 +40,7 @@ export interface OmpExtensionAPI {
       handler: (args: string, ctx: OmpExtensionContext) => Promise<void> | void;
     },
   ): void;
-  sendUserMessage(content: unknown, options?: OmpSendUserMessageOptions): unknown;
+  sendUserMessage(content: string | ContentBlock[], options?: OmpSendUserMessageOptions): Promise<void> | void;
   getSessionName?: () => string | undefined;
 }
 
@@ -70,6 +71,13 @@ const IMAGE_MIME_TYPES: Record<string, string> = {
 type ContentBlock =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
+
+interface SessionProvenance {
+  manager: OmpSessionManagerLike;
+  id: string;
+  file?: string;
+  hasParentSession: boolean;
+}
 
 function readValidatedImageBlock(rawPath: unknown): ContentBlock {
   if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
@@ -112,17 +120,26 @@ function normalizeSessionPath(file: string): string {
   return /^[A-Za-z]:\//.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
-function isNestedTaskTranscript(parentFile: unknown, candidateFile: unknown): boolean {
-  if (typeof parentFile !== "string" || typeof candidateFile !== "string") {
+function isNestedTaskTranscript(parentFile: string | undefined, candidateFile: string | undefined): boolean {
+  if (!candidateFile) {
     return false;
   }
-  const parent = normalizeSessionPath(parentFile);
   const candidate = normalizeSessionPath(candidateFile);
-  if (!parent || !candidate || candidate === parent) {
-    return false;
+  if (parentFile) {
+    const parent = normalizeSessionPath(parentFile);
+    const root = parent.endsWith(".jsonl") ? parent.slice(0, -6) : parent;
+    if (candidate.startsWith(`${root}/`)) {
+      return true;
+    }
   }
-  const root = parent.endsWith(".jsonl") ? parent.slice(0, -6) : parent;
-  return candidate.startsWith(`${root}/`);
+  // A child may initialize before its parent extension. OMP stores its
+  // transcript in the artifact directory beside the parent's .jsonl file.
+  const directory = path.dirname(candidate);
+  return directory !== "." && statSync(`${directory}.jsonl`, { throwIfNoEntry: false })?.isFile() === true;
+}
+
+function isSubagentContext(ctx: OmpExtensionContext): boolean {
+  return ctx.agentKind === "sub" || ctx.agent?.kind === "sub";
 }
 
 function resolveSessionTitle(pi: OmpExtensionAPI, ctx: OmpExtensionContext): string | undefined {
@@ -148,8 +165,13 @@ export function createLivePushExtension(
   options: LivePushExtensionOptions = {},
 ): (pi: OmpExtensionAPI) => void {
   return function livePushExtension(pi: OmpExtensionAPI): void {
-    const homeDir = resolveLivePushHome(options.homeDir);
-    const port = resolveHubPort(options.port);
+    let connection: { homeDir: string; port: number; address: string } | undefined;
+    try {
+      const port = resolveHubPort(options.port);
+      connection = { homeDir: resolveLivePushHome(options.homeDir), port, address: `127.0.0.1:${port}` };
+    } catch {
+      // Keep the command available for diagnosing invalid settings in the TUI.
+    }
     const ensureHubFn = options.ensureHubFn ?? ensureHub;
     const ownerRegistry = options.ownerRegistry ?? getDefaultOwnerRegistry();
     const paneKey = getPaneKey();
@@ -157,58 +179,59 @@ export function createLivePushExtension(
     const reconnectMaxMs = options.reconnectMaxMs ?? 5000;
 
     let ws: WebSocket | null = null;
-    let isRegistered = false;
-    let connecting = false;
-    let shuttingDown = false;
+    let registrationSent = false;
+    let connectAttempt: symbol | undefined;
     let backoffMs = reconnectBaseMs;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelReconnect: (() => void) | undefined;
+    let rootOwner: OmpRootOwner | undefined;
     let latestCtx: OmpExtensionContext | null = null;
     let currentSessionId = "";
     let currentCwd = "";
     let currentTitle: string | undefined;
+    let sessionGeneration = 0;
+    const promptAdmission = new AsyncLocalStorage<() => void>();
 
-    function scheduleTimeout(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+    function scheduleTimeout(ctx: OmpExtensionContext, fn: () => void, ms: number): () => void {
       try {
-        if (typeof latestCtx?.setTimeout === "function") {
-          return latestCtx.setTimeout(fn, ms);
+        if (ctx.setTimeout) {
+          const timer = ctx.setTimeout(fn, ms);
+          return () => ctx.clearTimer ? ctx.clearTimer(timer) : clearTimeout(timer);
         }
       } catch {
-        // fallback if ctx.setTimeout throws
+        // Older/disposed contexts may not provide a working managed scheduler.
       }
-      return setTimeout(fn, ms);
+      const timer = setTimeout(fn, ms);
+      timer.unref?.();
+      return () => clearTimeout(timer);
     }
 
     function clearReconnectTimer(): void {
-      if (reconnectTimer !== null) {
-        try {
-          clearTimeout(reconnectTimer);
-        } catch {
-          // ignore
-        }
-        reconnectTimer = null;
+      const cancel = cancelReconnect;
+      cancelReconnect = undefined;
+      try {
+        cancel?.();
+      } catch {
+        // An already-disposed scheduler can't stop a callback that has started.
       }
     }
 
     function scheduleReconnect(): void {
-      if (shuttingDown || reconnectTimer !== null || !currentSessionId) {
+      if (!latestCtx || cancelReconnect || !currentSessionId) {
         return;
       }
-      const delay = Math.min(reconnectMaxMs, backoffMs);
+      const delay = backoffMs;
       backoffMs = Math.min(reconnectMaxMs, backoffMs * 2);
-      reconnectTimer = scheduleTimeout(() => {
-        reconnectTimer = null;
-        if (!shuttingDown) {
-          void connect();
+      const cancel = scheduleTimeout(latestCtx, () => {
+        if (cancelReconnect !== cancel) {
+          return;
         }
+        cancelReconnect = undefined;
+        void connect();
       }, delay);
+      cancelReconnect = cancel;
     }
 
-    function readSessionProvenance(ctx: OmpExtensionContext): {
-      manager: OmpSessionManagerLike;
-      id: string;
-      file?: string;
-      hasParentSession: boolean;
-    } | null {
+    function readSessionProvenance(ctx: OmpExtensionContext): SessionProvenance | null {
       const manager = ctx?.sessionManager;
       if (!manager || typeof manager !== "object") {
         return null;
@@ -227,38 +250,35 @@ export function createLivePushExtension(
       };
     }
 
-    function isTopLevelSession(ctx: OmpExtensionContext, registerIfUnowned = true): boolean {
-      if (!ctx || typeof ctx !== "object") {
-        return false;
-      }
-      if (ctx.agentKind === "sub") {
-        return false;
-      }
-      if (ctx.agent?.kind === "sub") {
-        return false;
-      }
-      const current = readSessionProvenance(ctx);
-      if (!current) {
-        return false;
-      }
-      if (current.hasParentSession) {
-        return false;
-      }
+    function isEligibleSession(provenance: SessionProvenance): boolean {
       const owner = ownerRegistry.get(paneKey);
-      if (owner) {
-        if (isNestedTaskTranscript(owner.file, current.file)) {
-          return false;
-        }
-        return owner.manager === current.manager;
+      return (!owner || owner.manager === provenance.manager) &&
+        !provenance.hasParentSession &&
+        !isNestedTaskTranscript(owner?.file, provenance.file);
+    }
+
+    function closeSocket(socket: WebSocket, reason: string): void {
+      if (ws === socket) {
+        ws = null;
+        registrationSent = false;
       }
-      if (registerIfUnowned) {
-        ownerRegistry.set(paneKey, {
-          manager: current.manager,
-          id: current.id,
-          file: current.file,
-        });
+      try {
+        socket.close(1000, reason);
+      } catch {
+        // Already closed.
       }
-      return true;
+    }
+
+    function deactivateSession(): void {
+      currentSessionId = "";
+      latestCtx = null;
+      sessionGeneration++;
+      connectAttempt = undefined;
+      backoffMs = reconnectBaseMs;
+      clearReconnectTimer();
+      if (ws) {
+        closeSocket(ws, "session_shutdown");
+      }
     }
 
     function sendAck(
@@ -287,14 +307,23 @@ export function createLivePushExtension(
       if (!requestId) {
         return;
       }
+      const generation = sessionGeneration;
+      let acknowledged = false;
+      const acknowledge = (result: { ok: true; delivery: string } | { ok: false; error: string }) => {
+        if (!acknowledged && ws === socket && generation === sessionGeneration) {
+          acknowledged = true;
+          sendAck(socket, requestId, result);
+        }
+      };
       try {
-        if (typeof msg.session_id === "string" && currentSessionId && msg.session_id !== currentSessionId) {
-          sendAck(socket, requestId, { ok: false, error: "session_id mismatch" });
+        if (!latestCtx || msg.session_id !== currentSessionId ||
+            latestCtx.sessionManager?.getSessionId?.() !== currentSessionId) {
+          acknowledge({ ok: false, error: "session_id mismatch" });
           return;
         }
         const messageText = typeof msg.message === "string" ? msg.message : "";
         if (messageText.trim().length === 0) {
-          sendAck(socket, requestId, { ok: false, error: "message must be non-empty" });
+          acknowledge({ ok: false, error: "message must be non-empty" });
           return;
         }
 
@@ -305,7 +334,7 @@ export function createLivePushExtension(
           }
         }
 
-        const rawDeliverAs = (typeof msg.deliver_as === "string" ? msg.deliver_as : "auto") as DeliveryMode;
+        const rawDeliverAs = msg.deliver_as ?? "auto";
         let sendOptions: OmpSendUserMessageOptions;
         let delivery: string;
 
@@ -322,28 +351,36 @@ export function createLivePushExtension(
           sendOptions = { deliverAs: rawDeliverAs, attribution: "agent" };
           delivery = rawDeliverAs;
         } else {
-          sendAck(socket, requestId, { ok: false, error: `unsupported deliver_as: ${String(rawDeliverAs)}` });
+          acknowledge({ ok: false, error: `unsupported deliver_as: ${String(rawDeliverAs)}` });
           return;
         }
 
-        await Promise.resolve(pi.sendUserMessage(blocks, sendOptions));
-        sendAck(socket, requestId, { ok: true, delivery });
+        const success = () => acknowledge({ ok: true, delivery });
+        if (delivery === "prompt" || delivery === "aside") {
+          // Native idle sends resolve when the whole turn settles. Carry the
+          // request through the host's async chain until its user message starts.
+          await promptAdmission.run(success, () => pi.sendUserMessage(blocks, sendOptions));
+        } else {
+          await pi.sendUserMessage(blocks, sendOptions);
+        }
+        success();
       } catch (err) {
         const detail = err instanceof Error ? err.message : String(err);
-        sendAck(socket, requestId, { ok: false, error: detail });
+        acknowledge({ ok: false, error: detail });
       }
     }
 
     async function connect(): Promise<void> {
-      if (shuttingDown || connecting || !currentSessionId) {
+      if (!connection || connectAttempt || ws || cancelReconnect || !currentSessionId) {
         return;
       }
-      clearReconnectTimer();
-      connecting = true;
+      const { homeDir, port, address } = connection;
+      const attempt = Symbol();
+      connectAttempt = attempt;
       let shouldRetry = false;
       try {
         await ensureHubFn({ homeDir, port });
-        if (shuttingDown) {
+        if (connectAttempt !== attempt) {
           return;
         }
         const token = readToken(homeDir);
@@ -352,17 +389,12 @@ export function createLivePushExtension(
           return;
         }
 
-        const socket = new WebSocket(`ws://127.0.0.1:${port}/register`);
+        const socket = new WebSocket(`ws://${address}/register`);
         ws = socket;
-        isRegistered = false;
 
         socket.addEventListener("open", () => {
-          if (shuttingDown || ws !== socket) {
-            try {
-              socket.close(1000, "session_shutdown");
-            } catch {
-              // ignore
-            }
+          if (ws !== socket) {
+            closeSocket(socket, "session_shutdown");
             return;
           }
           try {
@@ -377,18 +409,23 @@ export function createLivePushExtension(
                 ...(currentTitle !== undefined ? { title: currentTitle } : {}),
               }),
             );
-            isRegistered = true;
-            backoffMs = reconnectBaseMs;
+            registrationSent = true;
           } catch {
-            // ignore send errors
+            closeSocket(socket, "register_failed");
+            scheduleReconnect();
           }
         });
 
         socket.addEventListener("message", (ev) => {
+          if (ws !== socket || !registrationSent) {
+            return;
+          }
           try {
             const raw = typeof ev.data === "string" ? ev.data : String(ev.data ?? "");
             const msg = JSON.parse(raw) as Record<string, unknown>;
             if (msg && typeof msg === "object" && msg.type === "send") {
+              // Only an admitted registration receives Wake Requests.
+              backoffMs = reconnectBaseMs;
               void handleIncomingSend(socket, msg);
             }
           } catch {
@@ -398,9 +435,14 @@ export function createLivePushExtension(
 
         socket.addEventListener("close", (ev) => {
           if (ws === socket) {
+            // First-frame auth has no success frame. Do not reset at WS open:
+            // auth, connection and cap failures must all retain their backoff.
+            if (registrationSent && (ev.reason === "hub_shutdown" || ev.code === 4002)) {
+              backoffMs = reconnectBaseMs;
+            }
             ws = null;
-            isRegistered = false;
-            if (!shuttingDown && ev.code !== 4000) {
+            registrationSent = false;
+            if (ev.code !== 4000) {
               scheduleReconnect();
             }
           }
@@ -413,36 +455,48 @@ export function createLivePushExtension(
         // never crash omp TUI on async I/O errors
         shouldRetry = true;
       } finally {
-        connecting = false;
-        if (shouldRetry && !shuttingDown) {
-          scheduleReconnect();
+        if (connectAttempt === attempt) {
+          connectAttempt = undefined;
+          if (shouldRetry) {
+            scheduleReconnect();
+          }
         }
       }
     }
 
-    function syncSessionState(ctx: OmpExtensionContext, emitUpdate: boolean): void {
+    function syncSessionState(_event: unknown, ctx: OmpExtensionContext): void {
+      if (!connection || !ctx || isSubagentContext(ctx)) {
+        return;
+      }
+      const owner = ownerRegistry.get(paneKey);
+      if (owner && owner !== rootOwner) {
+        return;
+      }
+      const ownsContext = rootOwner && rootOwner.manager === ctx.sessionManager;
       try {
-        if (!isTopLevelSession(ctx)) {
+        const provenance = readSessionProvenance(ctx);
+        if (!provenance || !isEligibleSession(provenance)) {
+          if (ownsContext) deactivateSession();
           return;
         }
-        const prov = readSessionProvenance(ctx)!;
-        shuttingDown = false;
+        if (!rootOwner) {
+          rootOwner = { manager: provenance.manager };
+          ownerRegistry.set(paneKey, rootOwner);
+        }
+        rootOwner.id = provenance.id;
+        rootOwner.file = provenance.file;
         latestCtx = ctx;
-        currentSessionId = prov.id;
-        currentCwd = typeof ctx.cwd === "string" && ctx.cwd ? ctx.cwd : process.cwd();
+        if (currentSessionId !== provenance.id) {
+          sessionGeneration++;
+          currentSessionId = provenance.id;
+        }
+        currentCwd = ctx.cwd || process.cwd();
         currentTitle = resolveSessionTitle(pi, ctx);
 
-        const owner = ownerRegistry.get(paneKey);
-        if (owner && owner.manager === prov.manager) {
-          owner.id = prov.id;
-          if (prov.file) {
-            owner.file = prov.file;
-          }
-        }
-
-        if (emitUpdate && ws && ws.readyState === WebSocket.OPEN && isRegistered) {
+        const socket = ws;
+        if (socket && socket.readyState === WebSocket.OPEN && registrationSent) {
           try {
-            ws.send(
+            socket.send(
               JSON.stringify({
                 type: "session_update",
                 session_id: currentSessionId,
@@ -450,39 +504,65 @@ export function createLivePushExtension(
                 ...(currentTitle !== undefined ? { title: currentTitle } : {}),
               }),
             );
-            return;
           } catch {
-            // fallback to reconnect if send fails
+            closeSocket(socket, "session_update_failed");
+            scheduleReconnect();
           }
-        }
-
-        if (!ws || ws.readyState === WebSocket.CLOSED) {
+        } else {
           void connect();
         }
       } catch {
-        // ignore
+        if (ownsContext) deactivateSession();
       }
+    }
+
+    async function registeredWithHub(sessionId: string): Promise<boolean> {
+      const socket = ws;
+      if (!connection || !socket || socket.readyState !== WebSocket.OPEN || !registrationSent) {
+        return false;
+      }
+      try {
+        const token = readToken(connection.homeDir);
+        if (!token) {
+          return false;
+        }
+        const response = await fetch(`http://${connection.address}/sessions?harness=omp`, {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(500),
+        });
+        if (!response.ok) {
+          return false;
+        }
+        const { sessions } = (await response.json()) as { sessions: SessionSummary[] };
+        if (ws === socket && currentSessionId === sessionId &&
+            sessions.some((entry) => entry.session_id === sessionId && entry.pid === process.pid)) {
+          backoffMs = reconnectBaseMs;
+          return true;
+        }
+      } catch {
+        // Status inspection must not interrupt the session.
+      }
+      return false;
     }
 
     if (typeof pi.registerCommand === "function") {
       pi.registerCommand("live-push-id", {
         description: "Show Native Session ID and live-push Hub connection status",
-        handler: (_args, ctx) => {
+        handler: async (_args, ctx) => {
           try {
-            const topLevel = isTopLevelSession(ctx, false);
-            const prov = readSessionProvenance(ctx);
-            const sessionId = prov?.id ?? (currentSessionId || "(none)");
-            let status: string;
-            if (!topLevel) {
+            const provenance = readSessionProvenance(ctx);
+            const sessionId = provenance?.id ?? "(none)";
+            let status = "disconnected";
+            if (isSubagentContext(ctx) || (provenance && !isEligibleSession(provenance))) {
               status = "excluded (subagent)";
-            } else if (ws && ws.readyState === WebSocket.OPEN && isRegistered) {
+            } else if (!connection) {
+              status = "disabled (invalid Hub port)";
+            } else if (await registeredWithHub(sessionId)) {
               status = "connected";
-            } else if (connecting || (ws && ws.readyState === WebSocket.CONNECTING)) {
+            } else if (connectAttempt || ws?.readyState === WebSocket.CONNECTING) {
               status = "connecting";
-            } else {
-              status = "disconnected";
             }
-            const info = `live-push session_id: ${sessionId} | status: ${status} | hub: 127.0.0.1:${port}`;
+            const info = `live-push session_id: ${sessionId} | status: ${status} | hub: ${connection?.address ?? "(unconfigured)"}`;
             if (typeof ctx?.ui?.notify === "function") {
               ctx.ui.notify(info, "info");
             } else {
@@ -495,37 +575,32 @@ export function createLivePushExtension(
       });
     }
 
-    pi.on("session_start", (_event, ctx) => {
-      syncSessionState(ctx, false);
-    });
+    pi.on("session_start", syncSessionState);
+    pi.on("session_switch", syncSessionState);
+    pi.on("session_clear", syncSessionState);
+    pi.on("session_branch", syncSessionState);
 
-    pi.on("session_switch", (_event, ctx) => {
-      syncSessionState(ctx, true);
-    });
-
-    pi.on("session_clear", (_event, ctx) => {
-      syncSessionState(ctx, true);
+    pi.on("message_start", (event, ctx) => {
+      const admit = promptAdmission.getStore();
+      if (!admit || !rootOwner || ctx.sessionManager !== rootOwner.manager || isSubagentContext(ctx)) {
+        return;
+      }
+      const message = (event as { message?: { role?: unknown; attribution?: unknown } } | null)?.message;
+      if (message?.role === "user" && message.attribution === "agent") {
+        admit();
+      }
     });
 
     pi.on("session_shutdown", (_event, ctx) => {
-      try {
-        if (ctx && !isTopLevelSession(ctx, false)) {
-          return;
-        }
-      } catch {
+      const owner = rootOwner;
+      if (!owner || (ctx && (ctx.sessionManager !== owner.manager || isSubagentContext(ctx)))) {
         return;
       }
-      shuttingDown = true;
-      isRegistered = false;
-      clearReconnectTimer();
-      if (ws) {
-        try {
-          ws.close(1000, "session_shutdown");
-        } catch {
-          // ignore
-        }
-        ws = null;
+      if (ownerRegistry.get(paneKey) === owner) {
+        ownerRegistry.delete(paneKey);
       }
+      rootOwner = undefined;
+      deactivateSession();
     });
   };
 }

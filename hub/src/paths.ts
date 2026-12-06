@@ -17,17 +17,20 @@ export function resolveLivePushHome(homeDir?: string): string {
 }
 
 export function resolveHubPort(port?: number): number {
-  if (port !== undefined) {
-    return port;
+  return resolvePort(port, 1, "Hub client");
+}
+
+export function resolveHubBindPort(port?: number): number {
+  return resolvePort(port, 0, "Hub bind");
+}
+
+function resolvePort(port: number | undefined, min: number, purpose: string): number {
+  const configured = process.env.LIVE_PUSH_PORT?.trim();
+  const resolved = port ?? (configured ? (/^\d+$/.test(configured) ? Number(configured) : NaN) : DEFAULT_HUB_PORT);
+  if (!Number.isInteger(resolved) || resolved < min || resolved > 65535) {
+    throw new Error(`${purpose} port must be an integer from ${min} through 65535`);
   }
-  const envPort = process.env.LIVE_PUSH_PORT;
-  if (envPort !== undefined && envPort.trim().length > 0) {
-    const parsed = Number.parseInt(envPort, 10);
-    if (!Number.isNaN(parsed) && parsed >= 0 && parsed <= 65535) {
-      return parsed;
-    }
-  }
-  return DEFAULT_HUB_PORT;
+  return resolved;
 }
 
 export function getTokenPath(homeDir: string): string {

@@ -3,11 +3,13 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ensureHub, resolveRuntime } from "../src/ensure-hub";
-import { startHubServer, type HubServerHandle } from "../src/server";
 
+const runtime = {
+  bunPath: process.execPath,
+  hubEntry: path.resolve(import.meta.dir, "..", "src", "server.ts"),
+};
 const tempDirs: string[] = [];
 const spawnedHubs: Array<{ homeDir: string; port: number }> = [];
-const inProcessHubs: HubServerHandle[] = [];
 
 function makeTempHome(): string {
   const dir = mkdtempSync(path.join(tmpdir(), "live-push-ensure-test-"));
@@ -61,10 +63,6 @@ afterEach(async () => {
     const target = spawnedHubs.pop()!;
     await shutdownSpawnedHub(target.homeDir, target.port);
   }
-  while (inProcessHubs.length > 0) {
-    const hub = inProcessHubs.pop()!;
-    await hub.stop();
-  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     rmSync(dir, { recursive: true, force: true });
@@ -114,12 +112,20 @@ describe("ensure-hub", () => {
     }
   });
 
+  test("rejects port 0 for a client instead of spawning a Hub it cannot address", async () => {
+    const homeDir = makeTempHome();
+    await expect(
+      ensureHub({ homeDir, port: 0, bunPath: path.join(homeDir, "nonexistent-bun") }),
+    ).rejects.toThrow(/client port.*1.*65535/i);
+    expect(existsSync(path.join(homeDir, "hub.json"))).toBe(false);
+  });
+
   test("spawns detached windowless Hub when offline, reuses when online, and shuts down cleanly", async () => {
     const homeDir = makeTempHome();
     const port = reserveFreePort();
     spawnedHubs.push({ homeDir, port });
 
-    const first = await ensureHub({ homeDir, port });
+    const first = await ensureHub({ ...runtime, homeDir, port });
     expect(first.ok).toBe(true);
     expect(first.started).toBe(true);
     expect(first.health.service).toBe("live-push-hub");
@@ -132,7 +138,7 @@ describe("ensure-hub", () => {
     expect(state.pid).toBe(first.health.pid);
 
     // Second call probes /healthz and reuses immediately
-    const second = await ensureHub({ homeDir, port });
+    const second = await ensureHub({ ...runtime, homeDir, port });
     expect(second.ok).toBe(true);
     expect(second.started).toBe(false);
     expect(second.health.pid).toBe(first.health.pid);
@@ -155,9 +161,9 @@ describe("ensure-hub", () => {
 
     // Launch 3 concurrent ensureHub calls while offline
     const results = await Promise.all([
-      ensureHub({ homeDir, port }),
-      ensureHub({ homeDir, port }),
-      ensureHub({ homeDir, port }),
+      ensureHub({ ...runtime, homeDir, port }),
+      ensureHub({ ...runtime, homeDir, port }),
+      ensureHub({ ...runtime, homeDir, port }),
     ]);
 
     const pids = new Set(results.map((r) => r.health.pid));
@@ -171,9 +177,7 @@ describe("ensure-hub", () => {
     const winnerPid = results[0].health.pid;
 
     // Directly spawn a competing server.ts on the same port -> loser catches EADDRINUSE, confirms /healthz, exits 0
-    const serverEntry = path.resolve(import.meta.dir, "..", "src", "server.ts");
-    const bunExe = Bun.which("bun") ?? process.execPath;
-    const loser = Bun.spawn([bunExe, serverEntry], {
+    const loser = Bun.spawn([runtime.bunPath, runtime.hubEntry], {
       env: {
         ...process.env,
         LIVE_PUSH_HOME: homeDir,
@@ -188,6 +192,11 @@ describe("ensure-hub", () => {
     // Winner's hub.json is untouched
     const hubJson = JSON.parse(readFileSync(path.join(homeDir, "hub.json"), "utf8")) as { pid: number };
     expect(hubJson.pid).toBe(winnerPid);
+    const token = readFileSync(path.join(homeDir, "token"), "utf8").trim();
+    const sessions = await fetch(`http://127.0.0.1:${port}/sessions`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(sessions.status).toBe(200);
   });
 
   test("server.ts exits non-zero when EADDRINUSE is held by a non-live-push-hub service", async () => {
@@ -204,9 +213,7 @@ describe("ensure-hub", () => {
     });
 
     try {
-      const serverEntry = path.resolve(import.meta.dir, "..", "src", "server.ts");
-      const bunExe = Bun.which("bun") ?? process.execPath;
-      const proc = Bun.spawn([bunExe, serverEntry], {
+      const proc = Bun.spawn([runtime.bunPath, runtime.hubEntry], {
         env: {
           ...process.env,
           LIVE_PUSH_HOME: homeDir,
@@ -217,6 +224,7 @@ describe("ensure-hub", () => {
       });
       const exitCode = await proc.exited;
       expect(exitCode).not.toBe(0);
+      expect(existsSync(path.join(homeDir, "token"))).toBe(false);
     } finally {
       fakeServer.stop(true);
     }
