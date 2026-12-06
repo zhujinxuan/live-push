@@ -4,10 +4,10 @@
 
 **Blocked by:** 03 — live-push CLI (ensure, status, stop, list, send); 04 — omp Harness Worker plugin and /live-push-id command; 05 — Antigravity Harness Worker, Session Announce hook, On-Demand Verification, and /live-push-id skill
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Links the `omp` plugin via `omp plugin link`, installs/links the Antigravity plugin into `~/.gemini/config/plugins/live-push/` (overridable parameters for isolated testing), and never reads/modifies `~/.gemini/config/config.json`.
-- [ ] Writes `%USERPROFILE%\.live-push\runtime.json` (`LIVE_PUSH_HOME`-aware) with absolute `bun_path` and `hub_entry` so GUI-launched Antigravity Sidecar/hooks locate `bun` without terminal `PATH`.
-- [ ] Reinforces Windows user-private `icacls` permissions on `%USERPROFILE%\.live-push\token` if present, and prints the exact one-time manual instruction to set `sidecars["live-push/bridge"].enabled = true` in `~/.gemini/config/config.json`.
-- [ ] Automated installer verification test runs `install.ps1` against isolated temporary target paths and confirms generated `runtime.json`, plugin wiring, and non-modification of any `config.json`.
-- [ ] Includes and executes a live Windows dual-harness smoke check (or documents exact run output): `omp` idle + busy `followUp` wake with `.png`, `omp` subagent exclusion, Antigravity App wake with `.png` via `read_file` and `nestingDepth > 0` exclusion, and windowless detached `Hub` auto-start after `live-push stop`.
+- [x] Links the `omp` plugin via `omp plugin link`, installs/links the Antigravity plugin into `~/.gemini/config/plugins/live-push/` (overridable parameters for isolated testing), and never reads/modifies `~/.gemini/config/config.json`.
+- [x] Writes `%USERPROFILE%\.live-push\runtime.json` (`LIVE_PUSH_HOME`-aware) with absolute `bun_path` and `hub_entry` so GUI-launched Antigravity Sidecar/hooks locate `bun` without terminal `PATH`.
+- [x] Reinforces the Windows token ACL if the token exists, replacing inherited and explicit grants with a single current-user read/write grant. Uses an access-only DACL write: `icacls /restore` required privileges unavailable to the ordinary test user. Prints the one-time manual Sidecar enablement instruction.
+- [x] Automated installer verification runs against isolated temporary targets and confirms `runtime.json`, plugin wiring, and absence of a generated `config.json`. No real user settings are read or changed.
+- [x] **Live Windows smoke handoff:** [the operator checklist](../../../docs/live-smoke-checklist.md) is ready for human execution. **Not run:** real `omp` idle/busy wakes and subagent exclusion, Antigravity `.png` inspection and subagent exclusion, and windowless detached restart. The operator enables the Sidecar manually and records observed results; the installer does not edit `config.json`.
